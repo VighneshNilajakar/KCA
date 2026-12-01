@@ -543,3 +543,53 @@ python -m pytest -q
 ...............................                                          [100%]
 31 passed in 36.54s
 ```
+
+A later accessibility/UX polish pass added a recognized-text hint, a
+`<noscript>` message, and `prefers-reduced-motion` handling. Final re-run
+against a clean keyless server: `node --check static/app.js` OK,
+`python -m pytest -q` **31 passed in 32.35s**, browser smoke **passed**,
+reconnect p95 **158.1 ms**, no console errors. The background server was
+stopped afterward; earlier `Shell.NotFoundError` shell notices were from
+shutting down background processes, not from KCA.
+
+## UI design/responsive restructure (2026-12-01)
+
+A later request specifically asked to fix alignment, put chat left, put
+technical/recovery details right, and make everything accessible in any screen
+dimensions. Implemented in `static/index.html` + `static/style.css`:
+
+- **Mute button:** top-right control is now a stable `.mute-btn`
+  (`inline-flex; align-items:center; justify-content:center; min-height:44px`)
+  with `aria-pressed`, dynamic `aria-label`, title, icon, and visible label;
+  `toggleMute` no longer replaces `textContent` and erase the accessible name.
+- **Two-column layout:** `main.app-layout` grid is
+  `minmax(0,1fr) minmax(300px,400px)`. Chat (`#chatPanel`) is the left/fluid
+  column; technical details (`#devPanel`, still collapsible) is the right
+  column. On `max-width:1080px` it becomes one column, chat first, technical
+  details second, preserving order and no overlap.
+- **Responsive integrity:** `max-width:100%`, `min-width:0`, `overflow-wrap`
+  for text/code, wrapping buttons, scrollable conversation and event log,
+  safe-area padding, `viewport-fit=cover`, 44px tap targets, checkbox/radio
+  excluded from 44px input sizing, reduced-motion support, `noscript`, skip
+  link, focus-visible, and responsive header. No horizontal page scroll.
+- Reliability protocol and element IDs were preserved, so the browser smoke
+  script still passes.
+
+### Verified
+
+```text
+node --check static/app.js                  # OK
+python -m pytest -q                         # 31 passed in 32.49s
+browser smoke test (keyless server)         # BROWSER SMOKE PASSED, p95 105.9 ms, no console errors
+```
+
+A Playwright metric check opened `#devPanel` and measured layout at seven
+viewports. It found `scrollWidth == innerWidth` (no horizontal overflow),
+no element overflow, correct two-column on wide screens, correct single-column
+order on narrow screens, and mute-button center aligned with the connection
+badge on top-right. Observed widths (chat/dev): 320px→300px single col;
+390px→370px single col; 768px→744px single col; 1080px→1056px single col;
+1280px→`840px 400px`; 1920px→`1000px 400px`; 1000px→976px single col. The
+test server was stopped afterward; no server remains listening. This is a
+numeric layout check, not a visual image inspection (this environment cannot
+render screenshots back to the model).

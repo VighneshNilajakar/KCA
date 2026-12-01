@@ -1080,7 +1080,12 @@ function maybeSpeak(responseId, text) {
 function toggleMute() {
   markInteraction();
   state.audioMuted = !state.audioMuted;
-  els.muteBtn.textContent = state.audioMuted ? "🔇" : "🔊";
+  const icon = els.muteBtn.querySelector(".mute-icon");
+  const label = els.muteBtn.querySelector(".mute-label");
+  if (icon) icon.textContent = state.audioMuted ? "🔇" : "🔊";
+  if (label) label.textContent = state.audioMuted ? "Unmute" : "Mute";
+  els.muteBtn.setAttribute("aria-pressed", String(state.audioMuted));
+  els.muteBtn.setAttribute("aria-label", state.audioMuted ? "Unmute spoken replies" : "Mute spoken replies");
   els.muteBtn.title = state.audioMuted ? "Unmute spoken replies" : "Mute spoken replies";
   if (state.audioMuted) stopSpeaking();
   logEvent("audio_mute_toggled", { muted: state.audioMuted });

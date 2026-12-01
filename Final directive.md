@@ -331,3 +331,16 @@ session; replay says "Play reply" vs "Speak reply" by `audio_status`; mobile
 header shortens the subtitle. Browser smoke passed in synthetic mode (p95
 **158.7 ms**); full suite **31 passed in 36.54s**. It must run against a
 keyless server because it asserts a synthetic reply.
+
+## 10. Responsive UI design fix
+
+A later "Fix the UI Design" request changed layout only: top-right Mute is a
+stable accessible `.mute-btn` (no `textContent` overwrite); `main.app-layout`
+is a responsive grid with conversation left and collapsible technical/recovery
+details right; `max-width:1080px` stacks chat first; no horizontal overflow,
+wrapping controls, 44px targets, safe areas, scrollable logs, focus-visible,
+skip link, reduced-motion, `noscript`, and friendly statuses are preserved.
+Verified: `node --check`, `python -m pytest -q` 31 passed, browser smoke
+p95 105.9 ms, Playwright no-overflow checks at 320/390/768/1080/1280/1920/1000px.
+Screenshots cannot be rendered back to this model, so layout was verified
+numerically, not visually.
