@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Keep the Conversation Alive</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>Keep the Conversation Alive</h1>
+      <p class="subtitle">Context &amp; pipeline reliability prototype &middot; synthetic messages only</p>
+    </div>
+    <div class="session-box">
+      <span class="eyebrow">Session</span>
+      <code id="sessionId">...</code>
+      <span id="connectionBadge" class="badge state-reconnecting">reconnecting</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel conversation-panel">
+      <div class="panel-head">
+        <div>
+          <h2>Conversation</h2>
+          <p class="hint">Durable turns restored from SQLite after reconnect.</p>
+        </div>
+        <span id="turnCount" class="muted">0 turns</span>
+      </div>
+
+      <div id="conversation" class="conversation">
+        <p id="emptyState" class="empty">No durable turns yet. Send a synthetic message or finalize a transcript.</p>
+      </div>
+
+      <div id="provisionalArea" class="provisional-area hidden">
+        <span class="tag tag-provisional">provisional &middot; not committed</span>
+        <p id="provisionalText"></p>
+      </div>
+
+      <form id="composer" class="composer">
+        <label for="messageInput">Synthetic message</label>
+        <textarea id="messageInput" maxlength="1000" rows="2"
+          placeholder="Type a synthetic message. Sending while disconnected queues it for retry."></textarea>
+        <div class="composer-row">
+          <label class="inline-field">Processing delay
+            <input id="delayInput" type="number" min="0" max="10000" step="100" value="800">
+            ms
+          </label>
+          <button id="submitBtn" type="submit" class="primary">Send message</button>
+        </div>
+      </form>
+    </section>
+
+    <aside class="side-column">
+      <section class="panel">
+        <h2>Connection &amp; recovery</h2>
+        <div class="button-row">
+          <button id="disconnectBtn" type="button" class="danger">Disconnect</button>
+          <button id="reconnectBtn" type="button">Reconnect</button>
+        </div>
+        <p class="hint">
+          Disconnect, send a message while offline, then reconnect. The client
+          retries the same message ID and the server accepts it once.
+        </p>
+        <label class="check">
+          <input id="dropAck" type="checkbox">
+          Drop the next ACK (tests server retry and client deduplication)
+        </label>
+        <p id="recoveryStatus" class="recovery-status">Not restored yet.</p>
+      </section>
+
+      <section class="panel">
+        <h2>Transcript simulation</h2>
+        <label for="transcriptInput">Synthetic interim text</label>
+        <textarea id="transcriptInput" maxlength="1000" rows="2"
+          placeholder="Interim text is provisional UI state only."></textarea>
+        <div class="button-row wrap">
+          <button id="provisionalBtn" type="button">Send provisional</button>
+          <button id="finalizeBtn" type="button" class="primary">Finalize transcript</button>
+          <button id="repeatFinalizeBtn" type="button" disabled>Repeat last finalize</button>
+        </div>
+        <p id="transcriptState" class="hint">No provisional update yet.</p>
+      </section>
+
+      <section class="panel log-panel">
+        <div class="panel-head">
+          <div>
+            <h2>Event log</h2>
+            <p class="hint">Server events are restored after reconnect.</p>
+          </div>
+          <button id="clearLogBtn" type="button" class="small">Clear view</button>
+        </div>
+        <ol id="eventLog" class="event-log"></ol>
+      </section>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
