@@ -183,3 +183,151 @@ The implementation is ready for local demonstration:
   status, corrections, and out-of-scope/not-run items.
 - Remaining known gaps are listed in `evidence.md`; the largest is that backend
   process/machine crash recovery is intentionally out of scope.
+
+## 7. Upgrade directive (real AI, speech recognition, voice responses)
+
+### Directive supplied to the AI tool
+
+The later user instruction was to extend, not rewrite, the working prototype
+with a real LLM, real microphone speech-to-text, generated speech output, a
+friendly non-technical interface, and full preservation of the existing
+message lifecycle. It required inspection first, a brief report of proposed
+changes before implementation, mocked automated tests with no paid API access,
+a separate credentialed manual check, honest evidence, and updates to
+`README.md`, `.env.example`, `evidence.md`, and this file. It also required
+`intent.md` to stay intact unless a material scope change required an explicit
+amendment.
+
+`AGENTS.md` and the original `intent.md` explicitly excluded real LLM,
+microphone, speaker, and production voice-assistant work. That conflict was
+reported before implementation. Section 13 of `intent.md` now records the
+explicit amendment; the original text was not overwritten.
+
+### Implemented approach
+
+- `app/config.py`: all provider/model/limit settings from environment;
+  `public_dict()` exposes capability flags only, never keys.
+- `app/ai.py`: one OpenAI-compatible httpx adapter for Gemini and Groq,
+  Gemini first, Groq only for retryable errors, synthetic responder when no
+  keys; bounded session-only history and streamed-response accumulation.
+- `app/speech.py`: MIME/size validation, Groq Whisper multipart transcription,
+  Groq Orpheus TTS, friendly error mapping.
+- `app/db.py`: additive audio-state columns with migration; text and ACK state
+  are untouched by audio state changes.
+- `app/main.py`: pipeline is LLM → persist text → TTS → persist audio state →
+  deliver → explicit ACK, still in an independent task. New endpoints:
+  `/api/voice/config`, `/api/speech/transcribe`, `/api/audio/{response_id}`.
+- `static/`: voice-first interface with large mic button, listening/processing
+  status, editable recognized text, replay/stop/mute, typing alternative;
+  original diagnostic controls moved into a collapsible developer panel with
+  the same element IDs.
+- `scripts/manual_real_provider_check.py`: optional credentialed check that
+  prints observed provider/TTS/STT results and exits with "Not run" when keys
+  are absent.
+
+### Reproducible workflow (upgrade)
+
+```bash
+pip install -r requirements.txt
+python -m pytest -s -q                     # 31 passed in 34.08s; final rerun 38.79s
+
+KCA_DB_PATH="$LOCALAPPDATA/Temp/kca-ui-voice.db" \
+  python -m uvicorn app.main:app --host 127.0.0.1 --port 8765
+BASE_URL="http://127.0.0.1:8765" \
+PLAYWRIGHT_MODULE="$LOCALAPPDATA/Temp/kca-playwright/node_modules/playwright" \
+  node scripts/browser_smoke.cjs          # BROWSER SMOKE PASSED, p95 155.9 ms
+```
+
+With your own keys loaded into the server environment:
+
+```bash
+python scripts/manual_real_provider_check.py http://127.0.0.1:8000
+```
+
+This was **not run** here because no keys were present.
+
+### Where AI-generated output was checked or corrected
+
+| Check | What happened | Correction |
+|---|---|---|
+| Baseline before changes | `python -m pytest -q` → 14 passed | Recorded in `evidence.md`; used as the preservation target |
+| Adapter HTTP tests | `AttributeError: no attribute api_key` | Added `self.api_key` in `OpenAICompatProvider.__init__`; 9/9 then passed |
+| STT validation tests | Injected fake accepted `text/plain` because validation lived only in the real service | Moved validation into the HTTP endpoint; 8/8 voice tests then passed |
+| Browser smoke after UI redesign | Legacy controls were inside a collapsed `<details>` panel and could not be filled | Opened the panel from the smoke script after load/reload; all 11 checks passed |
+| Full suite after all changes | 31 passed | Recorded actual output; no test was marked Pass without a run |
+| Real provider behaviour | No keys present | Marked **Not run**; manual script provided, no result fabricated |
+| `intent.md` integrity | Scope changed materially | Appended explicit amendment section 13 instead of rewriting the brief |
+
+### Scope and limitations after upgrade
+
+- Reliability guarantees and AC-01–AC-12 are unchanged and still pass.
+- Real providers are optional; synthetic/text-only mode remains the default
+  without keys and is what the automated suite exercises.
+- Audio is in-memory only; text history is durable. Process restart is still
+  out of scope.
+- Streaming is accumulated internally so the delivery protocol still sends
+  one durable response per turn.
+- Browser speech APIs and audible playback were not verified with a real
+  microphone or listener; `evidence.md` marks those checks **Not run**.
+
+## 8. Credentialed setup and validation (user-provided `.env`)
+
+### Instruction
+
+The user then supplied credentials in `.env` and asked to set up and validate.
+No key values were printed, logged into artifacts, or sent to the browser.
+
+### What was done
+
+- Added a stdlib-only `.env` loader in `app/config.py`; real environment
+  variables win. No new dependency was needed. `scripts/manual_real_provider_check.py`
+  calls the same loader and prints the session ID for reproducible inspection.
+- Queried the public health/voice-config endpoints: real mode, STT and TTS
+  capability flags true.
+- Ran the manual credentialed script. First run fell back from Gemini to Groq:
+  Gemini returned 503 with the then-configured `gemini-3.8-flash`.
+- Queried the key's model list, corrected `GEMINI_MODEL` to `gemini-2.5-flash`
+  in `app/config.py`, `.env.example`, and the single model line in the user's
+  `.env`, then restarted and reran: Gemini succeeded directly and was recorded
+  by `llm_provider_succeeded` with `streamed=true`.
+- Direct Groq TTS diagnostics showed HTTP 400 `model_terms_required` for
+  `canopylabs/orpheus-v1-english`. This requires the account owner to accept
+  terms; it was not bypassed. Text replies remain intact and `audio_status`
+  became `failed` with `audio_error=tts_provider_error:http400`.
+- Validated real STT with genuine speech: Gemini native TTS generated a short
+  sentence, the PCM was wrapped as WAV and uploaded to KCA's Whisper endpoint,
+  which returned `Hello KCA Voice Check.` with `method=groq_whisper`.
+- Found a race where the retry loop delivered a response before audio-state
+  persistence. Added an `audio_pending` gate around TTS preparation and added
+  event-order assertions to two tests. Full suite after the fix: **31 passed
+  in 35.91s**.
+
+### Where generated output was checked or corrected
+
+| Check | What happened | Correction |
+|---|---|---|
+| First real LLM run | Gemini 503, Groq fallback | Queried real model list; changed default and `.env` model to `gemini-2.5-flash`; reran successfully |
+| Real TTS run | HTTP 400 `model_terms_required` | Not a code defect; documented the account action needed. Added HTTP status to `audio_error` for traceability |
+| Event ordering | Retry loop delivered before audio state was persisted | Added `audio_pending` gate and regression assertions |
+| STT with beep | Transcript was only `.` | Added a separate real-speech round-trip check; recorded the exact observed transcript |
+| Secrets | `.env` contains live keys | Kept `.env` gitignored; never printed or copied values into docs |
+
+### Remaining status
+
+Real Gemini chat and real Groq Whisper STT are validated. Real Groq TTS is
+**blocked by provider terms acceptance**, not by application code; text and
+browser fallback still work. Real microphone capture and audible playback were
+not exercised, and process-restart recovery remains out of scope.
+
+## 9. UI/UX fixes
+
+A later "Fix UI/UX" request added concrete usability fixes without changing
+the protocol or durability guarantees: diagnostic processing delay defaults to
+0 (not 800 ms); a live `voiceStatus` line tracks sending, thinking, reply, and
+reconnect; main-UI labels avoid provider names and technical terms; connection
+labels are friendly while retaining `restored`/`disconnected` tokens; mic
+aria-labels track listening state and stop an active browser-SpeechRecognition
+session; replay says "Play reply" vs "Speak reply" by `audio_status`; mobile
+header shortens the subtitle. Browser smoke passed in synthetic mode (p95
+**158.7 ms**); full suite **31 passed in 36.54s**. It must run against a
+keyless server because it asserts a synthetic reply.

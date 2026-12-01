@@ -53,6 +53,13 @@ async function waitBadge(page, fragment, timeout = 10000) {
   );
 }
 
+async function openDevPanel(page) {
+  await page.evaluate(() => {
+    const panel = document.querySelector("#devPanel");
+    if (panel) panel.open = true;
+  });
+}
+
 (async () => {
   const browser = await chromium.launch({
     channel: process.env.BROWSER_CHANNEL || "msedge",
@@ -68,6 +75,7 @@ async function waitBadge(page, fragment, timeout = 10000) {
   });
 
   await page.goto(`${BASE}/`, { waitUntil: "domcontentloaded" });
+  await openDevPanel(page);
   await waitBadge(page, "restored");
   const sessionId = (await page.locator("#sessionId").textContent()).trim();
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(sessionId)) {
@@ -76,6 +84,7 @@ async function waitBadge(page, fragment, timeout = 10000) {
   console.log("1. page loaded and restored; session", sessionId);
 
   await page.reload({ waitUntil: "domcontentloaded" });
+  await openDevPanel(page);
   await waitBadge(page, "restored");
   const sessionAfterReload = (await page.locator("#sessionId").textContent()).trim();
   if (sessionAfterReload !== sessionId) {
@@ -261,6 +270,7 @@ async function waitBadge(page, fragment, timeout = 10000) {
   }
 
   await page.reload({ waitUntil: "domcontentloaded" });
+  await openDevPanel(page);
   await waitBadge(page, "restored");
   for (const text of [
     "browser typed hello",

@@ -1,212 +1,189 @@
-# Keep the Conversation Alive — Context & Pipeline prototype
+# KCA — Keep the Conversation Alive
 
-A small, local, reproducible reliability demonstration built for the
-**Context and pipeline** track of MUST's "Keep the Conversation Alive" Quest.
-It uses **synthetic text only**. It is not a voice assistant, LLM product, or
-production deployment.
+A small local prototype that demonstrates **reliable conversation continuity**
+and, optionally, a **real AI voice experience**. The reliability architecture
+is unchanged: while the backend process stays alive, accepted work continues
+through a browser disconnect; responses are persisted before delivery;
+reconnecting with the same session restores history and retries unacknowledged
+responses with stable IDs and explicit ACKs.
 
-The core claim is narrow and testable: **while the backend process stays alive,
-accepted work survives a browser disconnect; completed responses are persisted
-before delivery; reconnecting with the same session restores history and
-retries unacknowledged responses.** Delivery is at-least-once with stable IDs,
-client-side deduplication, and explicit application-level ACKs. Exactly-once
-delivery is not claimed.
+On top of that foundation, KCA can use a real LLM, Groq Whisper speech-to-text,
+and Groq Orpheus text-to-speech. With no API keys configured it keeps working
+in the original synthetic/text-only mode, so all automated tests run offline.
 
-## What it demonstrates
-
-- Stable browser session ID across reloads and temporary network loss.
-- Stable client-generated message/turn IDs; retrying an unaccepted message
-  reuses the same `(session_id, message_id)`.
-- Server-side deduplication of repeated submissions and repeated
-  transcript finalization.
-- Accepted work running in independent `asyncio` tasks, not owned by the
-  WebSocket connection.
-- Responses committed to SQLite **before** any WebSocket delivery attempt.
-- Reconnect restoration of finalized history, request status, and pending
-  responses.
-- Explicit ACK storage; a send attempt never marks a response acknowledged.
-- Server retry when an ACK is lost; client deduplication by response ID.
-- Provisional transcript text kept as temporary UI state only; only a final
-  transcript event creates a durable user-message record.
-- A visible event log with timestamps, message IDs, and response IDs.
-
-## Run
-
-Prerequisites: Python 3.11+ (verified on Python 3.14.4). No external services,
-API keys, or real data are needed.
+## Quick start
 
 ```bash
 python -m venv .venv
-# Windows:
-.venv\Scripts\activate
-# macOS/Linux:
-# source .venv/bin/activate
-
+# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Open <http://127.0.0.1:8000>.
+Open <http://127.0.0.1:8000>. No keys are needed to try the app: replies are
+synthetic until you configure a provider.
 
-- Default database: `data/kca.db` (SQLite, ignored by Git).
-- Override with `KCA_DB_PATH=/path/to/kca.db`.
-- Run exactly **one backend process/worker**. Background tasks and the live
-  connection registry are in this process; multi-worker coordination is out of
-  scope.
-- The server binds to localhost by default. Do not expose it publicly.
+- Default DB: `data/kca.db` (ignored by Git). Override with `KCA_DB_PATH`.
+- Run **one backend process/worker**. Background tasks and the connection
+  registry are in-process.
+- Bind to localhost unless you have explicit reason to expose it.
 
-## Minimal UI
+## Configure real AI and voice
 
-- **Conversation**: durable user turns, their origin (`typed` / `final
-  transcript`), status, and the associated synthetic response.
-- **Connection badge**: `connected`, `disconnected`, `reconnecting`,
-  `connected · restored`.
-- **Composer**: synthetic text, processing delay in ms (0–10,000), and send.
-- **Connection & recovery**: manual Disconnect/Reconnect, plus **Drop next ACK**
-  to exercise server retry and client deduplication.
-- **Transcript simulation**: send interim text (provisional UI only), finalize
-  it, and repeat the last finalization with the same turn ID.
-- **Event log**: client and restored server lifecycle events with IDs and
-  timestamps.
+Copy `.env.example` to `.env` and fill in your own keys. The app loads simple
+`KEY=VALUE` entries from `.env` at startup (real environment variables take
+precedence), so you can start Uvicorn directly. `.env` files are ignored by
+Git. **Never paste keys into the browser or into issue reports.**
 
-## Reproduce the main scenarios
+| Setting | Default | Purpose |
+|---|---|---|
+| `LLM_PROVIDER` | `gemini` | Primary provider (Gemini first; Groq fallback) |
+| `GEMINI_API_KEY` / `GROQ_API_KEY` | empty | Provider credentials |
+| `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai` | OpenAI-compatible endpoint |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model ID (verified against a real key's model list on 2026-12-01) |
+| `GROQ_BASE_URL` | `https://api.groq.com/openai/v1` | OpenAI-compatible endpoint |
+| `GROQ_MODEL` | `openai/gpt-oss-20b` | Fallback chat model |
+| `LLM_TIMEOUT_SECONDS` / `LLM_MAX_TOKENS` | `20` / `300` | Request budget |
+| `LLM_CONTEXT_TURNS` / `LLM_STREAM` | `8` / `true` | Bounded history; stream is accumulated before persistence |
+| `STT_ENABLED` / `GROQ_STT_MODEL` | `true` / `whisper-large-v3-turbo` | Multipart transcription |
+| `MAX_AUDIO_BYTES` / `MAX_RECORDING_SECONDS` | `10485760` / `30` | Upload/duration limits |
+| `TTS_ENABLED` / `GROQ_TTS_MODEL` | `true` / `canopylabs/orpheus-v1-english` | Optional speech output |
+| `GROQ_TTS_VOICE` / `GROQ_TTS_FORMAT` | `Ava` / `mp3` | Voice and browser-playable format |
 
-### 1. Basic accepted → processed → delivered → acknowledged
+Model IDs change; override them via these variables if your account sees
+different current models. The app never hardcodes a key or sends a key to the
+frontend. `GET /api/voice/config` exposes only capability flags.
 
-1. Leave the processing delay at `800` ms.
-2. Send `synthetic hello`.
-3. Watch the turn move through `accepted`, `processing`, `response ready`,
-   `delivered`, `acknowledged`.
-4. The event log shows `message_accepted`, `processing_started`,
-   `response_persisted`, `delivery_attempt`, `ack_sent`, `ack_confirmed`.
+**Provider fallback:** Gemini is attempted first. If it returns a retryable
+provider/network/rate-limit error (or times out), Groq is tried **only** if a
+Groq key is configured. Authentication errors, invalid requests, and malformed
+responses are recorded in the event log and are **not** silently retried on
+another provider. If no key is configured, the original synthetic responder is
+used and recorded as such. Both paths are asynchronous; the event loop is never
+blocked.
 
-### 2. Disconnect before acceptance; retry with the same message ID
+## Using the voice interface
 
-1. Click **Disconnect**.
-2. Send a message while disconnected. It is shown as `queued` and stored in the
-   browser outbox.
-3. Click **Reconnect**.
-4. The client sends the queued message with its original ID. The server accepts
-   it once; the event log shows `outbox_retry_sent` and then one accepted turn.
+1. Press the large microphone button. Allow microphone access when asked.
+2. Speak for up to 30 seconds; press the button again to finish early.
+3. KCA shows what it heard, then sends that **finalized transcript** as your
+   message. You can edit the recognized text before it is sent.
+4. KCA replies with text and, when TTS is configured, speaks it. Use
+   **🔊 Play reply** to replay, **Stop speaking** to interrupt, and the
+   speaker button in the header to mute/unmute.
+5. You can interrupt playback at any time by typing a message or speaking
+   again. Audio playback never acknowledges a response.
 
-### 3. Disconnect after acceptance; backend finishes while offline
+If server transcription is unavailable and the browser supports the Web Speech
+API, KCA falls back to browser speech recognition and labels the transcript
+method in the UI. Browser support is not universal; typing always works. Text
+replies remain available even if TTS fails.
 
-1. Set delay to `2000` ms and send a message.
-2. When it shows `accepted`/`processing`, click **Disconnect**.
-3. Wait at least two seconds, then click **Reconnect**.
-4. The response is restored and acknowledged. Server events show
-   `response_persisted` while no client was connected, followed by delivery on
-   reconnect.
+Groq's Orpheus TTS models require **terms acceptance** on the Groq account.
+If the server records `audio_error = tts_provider_error:http400`, accept the
+model terms in the Groq playground; until then text replies still work and the
+browser SpeechSynthesis fallback can read them aloud.
 
-### 4. Receive a response but lose its ACK
+Microphone audio is uploaded as multipart data, validated by MIME type and
+size, processed in memory, and **not stored permanently**. The generated audio
+is cached in memory by response ID so replay does not regenerate or duplicate
+a message. No audio bytes or conversation text are written to the event log.
 
-1. Check **Drop next ACK**.
-2. Send a message.
-3. The client displays the response once but drops its ACK
-   (`ack_dropped` in the log).
-4. The server retries delivery. The client does not add a second response and
-   ACKs again; the turn becomes `acknowledged`.
+## Reliability guarantees (preserved)
 
-### 5. Provisional vs final transcript
+- Stable session ID across reloads and outages; stable client message IDs.
+- Server deduplicates `(session_id, client_message_id)` with a SQLite
+  `UNIQUE` constraint; retries reuse the original ID.
+- Accepted work runs in independent `asyncio` tasks, not owned by the socket;
+  disconnect never cancels it.
+- Assistant text is persisted **before** any delivery attempt. TTS runs after
+  that and cannot erase the text response.
+- Delivery is at-least-once with stable response IDs, client deduplication,
+  and explicit ACKs. A send or audio playback alone never marks a response
+  acknowledged.
+- Reconnect restores finalized history, audio delivery state, and retries
+  every unacknowledged response.
+- Provisional transcript updates are UI-only; only finalization commits a
+  durable record, and repeated finalization is deduplicated.
 
-1. Enter synthetic interim text and click **Send provisional**.
-2. The text appears only in the dashed provisional area. Reload the page or
-   inspect `/api/sessions/<id>/state`: no durable turn exists.
-3. Click **Finalize transcript**. Exactly one `final transcript` turn is
-   committed.
-4. Click **Repeat last finalize**. The server reports a duplicate and no second
-   durable record is created.
-
-### 6. Session stability across reload
-
-Reload the page. The session ID in localStorage is reused, history is restored,
-and pending responses are re-delivered until acknowledged.
+The core guarantee applies only while the backend process remains alive.
+Exactly-once delivery and process-crash recovery are not claimed.
 
 ## Tests
-
-The acceptance suite starts a real Uvicorn server on a free localhost port with
-a temporary SQLite database and drives it over real WebSockets.
 
 ```bash
 python -m pytest -s -q
 ```
 
-Current recorded result: **14 passed in 21.67s** (see `evidence.md`). The suite
-includes ten-trial loops for AC-01 through AC-08, ten browser/protocol reconnect
-timings for AC-10, explicit ACK checks, concurrency, validation, and event
-traceability.
+The suite uses a real Uvicorn server, real WebSockets, real HTTP uploads, and
+a temporary SQLite database. External providers are mocked; no paid API access
+is required. It covers the original AC-01–AC-12 plus mocked LLM success,
+fallback, auth/timeout/rate-limit handling, context isolation, STT validation,
+TTS failure recovery, offline LLM/TTS processing, dropped ACKs, and replay.
 
-Optional browser smoke test (requires Node and Playwright; Edge channel is the
-default on this Windows machine):
+Optional browser check (requires Node and Playwright/Edge). It asserts
+synthetic replies, so start a server with no keys in the environment (this
+empty value takes precedence over `.env`):
 
 ```bash
-# In another terminal, with the app running on port 8000:
-# npm install playwright
-# If Edge is not available, install a Playwright browser and set
-# BROWSER_CHANNEL appropriately; set PLAYWRIGHT_MODULE if Playwright is not
-# installed locally.
+# In another terminal:
+KCA_DB_PATH=data/smoke.db GEMINI_API_KEY= GROQ_API_KEY= \
+  python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+# then:
 BASE_URL=http://127.0.0.1:8000 node scripts/browser_smoke.cjs
 ```
 
-The browser script exercises typed messages, offline queue/retry, processing
-during an outage, a dropped ACK, provisional/final transcript behavior,
-repeated finalization, page reload restoration, and ten reconnect-latency
-trials.
+Real-provider manual check (**only** with your own keys and the app running):
+
+```bash
+python scripts/manual_real_provider_check.py http://127.0.0.1:8000
+```
+
+It prints observed provider, TTS, and STT results; without keys it reports
+**Not run** and exits with code 2. No real-provider result is claimed here
+unless someone actually ran it and recorded it in `evidence.md`.
 
 ## Architecture
 
 ```
-Browser (vanilla JS + WebSocket + localStorage)
-        │  JSON events over /ws
-        ▼
+Browser (voice UI + WebSocket + localStorage)
+   │  JSON events over /ws; audio upload /api/speech/transcribe
+   ▼
 FastAPI / Uvicorn (single process)
-        │  short SQLite transactions
-        ├── turns: accepted work, status, response, ACK state
-        ├── events: append-only lifecycle trace
-        └── asyncio tasks (bounded semaphore) + pending-delivery retry loop
-        ▼
-SQLite (WAL)
+   ├── SQLite turns + append-only events (short transactions)
+   ├── independent asyncio tasks (bounded) for LLM → persist text → TTS
+   ├── in-memory audio cache keyed by response ID
+   └── at-least-once delivery loop + explicit ACK handling
+   ▼
+Gemini / Groq chat-completions, Groq Whisper, Groq Orpheus (all optional)
 ```
 
-- `app/main.py`: WebSocket protocol, validation, connection registry, delivery,
-  independent processing tasks, ACK handling, reconnect snapshot, retry loop.
-- `app/db.py`: schema and short-lived SQLite operations. No transaction is held
-  while simulated work or network delivery runs.
-- `static/`: minimal browser client.
-- `tests/`: real-server protocol tests.
-- `scripts/browser_smoke.cjs`: optional Playwright UI check.
+- `app/config.py`: env settings and a key-free public capability dictionary.
+- `app/ai.py`: OpenAI-compatible adapter, provider fallback, synthetic default.
+- `app/speech.py`: upload validation, Whisper transcription, Orpheus TTS.
+- `app/main.py`: protocol, pipeline, delivery, ACK, and new voice endpoints.
+- `app/db.py`: durable turns/events plus additive audio-state columns.
+- `static/`: friendly voice UI; developer diagnostics are in a collapsible
+  panel. Element IDs from the original reliability demo are preserved.
+- `tests/`: offline acceptance + mocked AI/speech/reliability tests.
+- `scripts/`: optional browser smoke and manual real-provider check.
 
-### Protocol summary
+### Endpoints
 
-Client → server: `hello`, `submit_message`, `finalize_transcript`,
-`transcript_provisional`, `ack`.
+- `GET /api/health`, `GET /api/voice/config`
+- `GET /api/sessions/<session_id>/state`, `GET .../events`
+- `POST /api/speech/transcribe?session_id=...` (multipart field `audio`)
+- `GET /api/audio/<response_id>?session_id=...` (generated on demand if needed)
 
-Server → client: `session_state`, `message_accepted`, `request_status`,
-`response`, `ack_confirmed`, `ack_rejected`, `transcript_finalized`,
-`provisional_recorded`, `error`.
+## Known limitations
 
-Durable turn uniqueness is enforced by
-`UNIQUE (session_id, client_message_id)`. A response ID is stable once
-persisted. A turn's `acknowledged_at` is written only by a matching ACK for that
-session and response ID.
-
-Inspection endpoints:
-
-- `GET /api/health`
-- `GET /api/sessions/<session_id>/state`
-- `GET /api/sessions/<session_id>/events?limit=250`
-
-## Limitations and reliability boundary
-
-- Recovery is guaranteed only while the **backend process remains alive**.
-  Process/machine crash recovery was not implemented or tested. In-memory tasks
-  and the connection registry do not survive a restart.
-- Delivery is at-least-once, not exactly-once. Duplicate delivery is expected
-  and handled by client deduplication plus ACKs.
-- Single process only; no multi-worker or multi-server coordination.
-- Local synthetic demo only: no microphone/speaker, speech-recognition
-  accuracy claim, external LLM, authentication, or production hardening.
-- AC-10 is a local-machine measurement of small synthetic history; it says
-  nothing about production network conditions.
-- See `evidence.md` for actual results, test counts, timings, and remaining
-  gaps.
+- Recovery holds only while the backend process stays alive.
+- Single process; no multi-worker coordination, auth, or deployment hardening.
+- Streaming is accumulated internally before one durable response is
+  delivered; it is not token-by-token in the UI.
+- Browser SpeechSynthesis/MediaRecorder/Web Speech support varies by browser.
+- Audio is cached in memory and is lost on restart; text history is not.
+- Model IDs, quotas, and pricing are provider-controlled; defaults are
+  documented starting points, not guarantees.
+- Local timings do not represent production network conditions. See
+  `evidence.md` for actual test results and `intent.md` for the scope amendment.

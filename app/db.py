@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS turns (
     delivery_attempts INTEGER NOT NULL DEFAULT 0,
     last_delivery_attempt_at TEXT,
     acknowledged_at TEXT,
+    audio_status TEXT NOT NULL DEFAULT 'none',
+    audio_error TEXT,
+    audio_content_type TEXT,
+    audio_updated_at TEXT,
     processing_delay_ms INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -63,10 +67,21 @@ CREATE INDEX IF NOT EXISTS idx_events_session
     ON events (session_id, id);
 """
 
+# Additive columns for older databases created before voice support.
+AUDIO_COLUMNS = {
+    "audio_status": "TEXT NOT NULL DEFAULT 'none'",
+    "audio_error": "TEXT",
+    "audio_content_type": "TEXT",
+    "audio_updated_at": "TEXT",
+}
+
 
 def serialize_turn(row: sqlite3.Row) -> dict[str, Any]:
     response = None
     if row["response_id"]:
+        keys = row.keys()
+        audio_status = row["audio_status"] if "audio_status" in keys else "none"
+        audio_error = row["audio_error"] if "audio_error" in keys else None
         response = {
             "response_id": row["response_id"],
             "text": row["response_text"],
@@ -75,6 +90,11 @@ def serialize_turn(row: sqlite3.Row) -> dict[str, Any]:
             "acknowledged_at": row["acknowledged_at"],
             "delivery_attempts": row["delivery_attempts"],
             "last_delivery_attempt_at": row["last_delivery_attempt_at"],
+            "audio_status": audio_status,
+            "audio_error": audio_error,
+            "audio_url": (
+                f"/api/audio/{row['response_id']}" if audio_status == "ready" else None
+            ),
         }
     return {
         "client_message_id": row["client_message_id"],
@@ -128,6 +148,12 @@ class Database:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
+            existing = {
+                row["name"] for row in conn.execute("PRAGMA table_info(turns)").fetchall()
+            }
+            for name, definition in AUDIO_COLUMNS.items():
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE turns ADD COLUMN {name} {definition}")
 
     @staticmethod
     def _event(
@@ -411,6 +437,73 @@ class Database:
         with self._connect() as conn:
             row = self._get_turn(conn, session_id, client_message_id)
             return serialize_turn(row) if row is not None else None
+
+    def get_turn_by_response(
+        self, session_id: str, response_id: str
+    ) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM turns
+                WHERE session_id = ? AND response_id = ?
+                """,
+                (session_id, response_id),
+            ).fetchone()
+            return serialize_turn(row) if row is not None else None
+
+    def set_audio_state(
+        self,
+        session_id: str,
+        response_id: str,
+        status: str,
+        *,
+        content_type: str | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Persist audio delivery state without touching text or ACK state."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM turns
+                WHERE session_id = ? AND response_id = ?
+                """,
+                (session_id, response_id),
+            ).fetchone()
+            if row is None:
+                return None
+            now = utc_now()
+            conn.execute(
+                """
+                UPDATE turns
+                SET audio_status = ?, audio_content_type = ?, audio_error = ?,
+                    audio_updated_at = ?, updated_at = ?
+                WHERE session_id = ? AND response_id = ?
+                """,
+                (
+                    status,
+                    content_type,
+                    (error or "")[:300] or None,
+                    now,
+                    now,
+                    session_id,
+                    response_id,
+                ),
+            )
+            self._event(
+                conn,
+                session_id,
+                "audio_state_changed",
+                client_message_id=row["client_message_id"],
+                response_id=response_id,
+                detail={
+                    "status": status,
+                    "error_code": (error or "")[:120] or None,
+                },
+            )
+            fresh = conn.execute(
+                "SELECT * FROM turns WHERE id = ?", (row["id"],)
+            ).fetchone()
+            return serialize_turn(fresh) if fresh is not None else None
 
     def list_turns(self, session_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:

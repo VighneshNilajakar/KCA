@@ -217,3 +217,329 @@ change to `intent.md`.
 - If a client never ACKs, the server retries indefinitely by design; this was
   not load-tested.
 - Synthetic responses are deterministic text; no response quality is claimed.
+
+## Upgrade: real AI and voice extension (2026-12-01)
+
+### Scope note
+
+A later user directive expanded the original synthetic-only scope. The original
+`intent.md` text was left intact and an explicit amendment (section 13) was
+added. `AGENTS.md` explicitly says not to silently expand into a voice
+assistant or real LLM product; the conflict was reported before implementation,
+and the user directive was treated as the current instruction.
+
+### Environment additions
+
+| Component | Version / detail |
+|---|---|
+| `python-multipart` | 0.0.34 (multipart audio uploads) |
+| Node.js / Playwright / Edge | unchanged from the original runs |
+| API keys | **not present** in this environment during verification |
+
+`GET /api/voice/config` therefore reported `llm_mode = synthetic`,
+`stt_available = false`, `tts_available = false` in the browser run. No real
+provider result is claimed below.
+
+### Commands and observed output (upgrade)
+
+Baseline before any upgrade change:
+
+```text
+python -m pytest -q
+..............                                                           [100%]
+14 passed in 20.29s
+```
+
+Focused adapter tests after adding the LLM adapter:
+
+```text
+python -m pytest tests/test_ai_adapter.py -q
+.........                                                                [100%]
+9 passed in 0.08s
+```
+
+Focused mocked AI/speech/reliability tests:
+
+```text
+python -m pytest tests/test_voice_pipeline.py -q
+........                                                                 [100%]
+8 passed in 11.11s
+```
+
+Full suite after all backend changes:
+
+```text
+python -m pytest -q
+...............................                                          [100%]
+31 passed in 34.08s
+```
+
+A final repeat run after documentation changes produced the same result:
+
+```text
+python -m pytest -q
+...............................                                          [100%]
+31 passed in 38.79s
+```
+
+Browser smoke against the redesigned UI (app started with
+`KCA_DB_PATH="$LOCALAPPDATA/Temp/kca-ui-voice.db" python -m uvicorn app.main:app --host 127.0.0.1 --port 8765`):
+
+```text
+BASE_URL="http://127.0.0.1:8765" \
+PLAYWRIGHT_MODULE="$LOCALAPPDATA/Temp/kca-playwright/node_modules/playwright" \
+node scripts/browser_smoke.cjs
+```
+
+Observed final output:
+
+```text
+1. page loaded and restored; session ec238d49-c33e-4b54-8476-836c1e55f834
+2. session ID survived reload: ec238d49-c33e-4b54-8476-836c1e55f834
+3. typed message processed, delivered, and acknowledged
+4. offline-queued message retried with same ID and accepted once
+5. response persisted while offline, restored, then acknowledged
+6. dropped ACK caused retry; UI kept one response; ACK eventually applied
+7. provisional transcript stayed out of durable history
+8. final transcript committed once; repeated finalization deduped
+9. browser reconnect ms= [103.9, 102, 103.6, 135.4, 94.4, 103.5, 155.9, 101.1, 148.1, 113.2] p95= 155.9
+10. reload restored conversation and server event log
+11. no browser page or console errors
+BROWSER SMOKE PASSED { sessionId: 'ec238d49-c33e-4b54-8476-836c1e55f834', turns: 5 }
+```
+
+The browser script now opens the collapsible developer panel before filling
+its legacy diagnostic controls. All original reliability steps still pass with
+the friendly voice-first UI.
+
+### Upgrade acceptance criteria — observed results
+
+Mocked = external provider calls replaced with deterministic fakes; real = an
+actual provider call was made. No real-provider test was run here.
+
+| ID | Target | Procedure actually run | Observed result | Status |
+|---|---|---|---|---|
+| AC-13 | Typed message gets a genuine LLM reply | Mocked `FakeLLM` injected into the live server; WebSocket submit; `test_voice_lifecycle_events_are_traceable`, `test_conversation_context_uses_only_its_own_session` | Reply came from the injected provider, persisted before delivery; provider attempt/success events recorded | **Pass (mocked)** |
+| AC-14 | Recorded voice becomes text, finalized once | `test_stt_valid_invalid_empty_and_unavailable` posts multipart audio, then queries turns | Valid upload returned `status=ok` and transcript text; invalid/empty/unavailable returned error codes; zero durable turns for all failed cases | **Pass (mocked)** |
+| AC-15 | LLM uses correct session context | `test_conversation_context_uses_only_its_own_session` with two sessions | Last call for session A contained A's text and not B's; bounded by `LLM_CONTEXT_TURNS` (separate adapter test) | **Pass (mocked)** |
+| AC-16 | Assistant text becomes playable audio | `test_tts_success_replay_does_not_duplicate_messages` | `audio_status=ready`, audio URL delivered; endpoint returned mock audio bytes; three replays did not regenerate or add turns | **Pass (mocked)** |
+| AC-17 | Stop / replay controls | Browser smoke + UI controls in `static/app.js` and `index.html`; no real audio device in headless run | Replay/stop/mute handlers present and browser run had no page or console errors; real audible playback not exercised | **Pass (UI presence only)** |
+| AC-18 | TTS failure preserves text | `test_tts_failure_preserves_text_response_and_recovery` | `audio_status=failed`, audio endpoint 503, text response still durable and acknowledged | **Pass (mocked)** |
+| AC-19 | Disconnect during LLM processing | `test_disconnect_during_llm_work_continues_and_recovers` | Accepted turn reached `response_ready` with no client; reconnect restored it and ACK cleared pending | **Pass (mocked)** |
+| AC-20 | Disconnect during TTS processing | `test_disconnect_during_tts_work_finishes_offline` | Audio reached `ready` while offline, text unacknowledged; reconnect restored both states | **Pass (mocked)** |
+| AC-21 | Reconnect restores audio delivery state | `test_disconnect_during_tts_work_finishes_offline`, browser smoke step 5 | Snapshot carried `audio_status` and replay URL; no extra assistant message created | **Pass (mocked)** |
+| AC-22 | Lost ACK creates no duplicate | `test_lost_ack_retries_without_duplicate_assistant_message`, browser smoke step 6 | Same response ID retried; one durable turn and one response ID; ACK applied after reconnect | **Pass (mocked + browser)** |
+| AC-23 | Provisional/final guarantees remain | Original AC-01–AC-03 in full suite; browser smoke steps 7–8 | Still pass after the upgrade; provisional text absent from durable history, finalization deduped | **Pass** |
+| AC-24 | Interface usable without technical terms | Redesigned `index.html`; browser smoke against real UI | Voice-first controls and friendly status text rendered; diagnostics moved into a collapsible panel; no console errors | **Pass (inspection + browser smoke)** |
+
+`AC-10` after the upgrade: browser reconnect p95 **155.9 ms** over ten local
+trials (target ≤ 1500 ms). The original protocol p95 **25.0 ms** was recorded
+before the upgrade; it was not re-measured after the upgrade.
+
+### Provider behaviour tests (mocked)
+
+- Gemini success: one attempt event, one success event, provider `gemini`.
+- Gemini network failure: Groq attempted, event `llm_provider_failed`
+  `kind=network`, `retryable=true`, provider `groq` returned the reply.
+- Gemini auth failure: Groq **not** called; event `kind=auth`,
+  `retryable=false`, `llm_unavailable` recorded.
+- Malformed completion: Groq **not** called; `kind=malformed` recorded.
+- Both providers unavailable: friendly reply, `llm_unavailable` recorded.
+- Missing keys: synthetic responder used; `llm_fallback` reason
+  `no_provider_configured` recorded.
+- HTTP 429 mapped to `rate_limit` (retryable); HTTP 401 mapped to `auth`
+  (not retryable).
+- Streaming SSE chunks were accumulated into one reply before persistence.
+
+### Corrections made during upgrade verification
+
+1. `OpenAICompatProvider.__init__` did not assign `self.api_key`; mocked HTTP
+   tests failed with `AttributeError`. Fixed and reran: 9/9 adapter tests pass.
+2. Upload validation lived only inside the real `SpeechService`, so an
+   injected fake accepted `text/plain`. Moved validation into the HTTP endpoint
+   as well, so MIME/size rules apply regardless of provider. Reran: 8/8 voice
+   pipeline tests pass.
+3. The old browser smoke script could no longer reach controls moved into the
+   collapsible developer panel. The test script now opens `#devPanel` after
+   load and reload; this is a test-tooling fix, not an application change.
+4. `tests/conftest.py` was refactored to share the real-server starter and to
+   force keys empty for the baseline fixture, so the reliability suite stays
+   offline even if a developer has credentials in their environment.
+
+### Not run / out of scope for the upgrade
+
+- Real Gemini, Groq, Whisper, or Orpheus calls: **Not run** (no keys in this
+  environment). `scripts/manual_real_provider_check.py` is provided for the
+  user to run with their own credentials and prints observed results only.
+- Real microphone capture, audible TTS playback, Stop/Replay with a human
+  listener, browser SpeechRecognition fallback in a real browser: **Not run**.
+  Headless Playwright has no genuine microphone or audio device.
+- Real-model accuracy, voice quality, latency, quotas, and cost: **not
+  measured**; defaults are documented starting points, not verified results.
+- Process-restart recovery, multi-worker coordination, authentication,
+  deployment hardening: **out of scope**, unchanged from the original brief.
+
+## Credentialed validation with the user's `.env` (2026-12-01)
+
+The user then placed real credentials in `.env`. **No key values are recorded
+here.** Both `GEMINI_API_KEY` and `GROQ_API_KEY` were set. A stdlib-only loader
+in `app/config.py` now reads simple `KEY=VALUE` lines from `.env` at import
+time; real environment variables take precedence. No dependency was added.
+
+### Setup and configuration observed
+
+```text
+python - <<'PY'
+from app.config import Settings
+s = Settings.from_env()
+print('llm_provider', s.llm_provider)
+print('gemini_model', s.gemini_model)
+print('groq_model', s.groq_model)
+print('keys set:', bool(s.gemini_api_key), bool(s.groq_api_key))
+PY
+```
+
+Observed: `llm_provider=gemini`, `gemini_model=gemini-3.8-flash` initially,
+`groq_model=openai/gpt-oss-20b`, both keys set. Public endpoints after the app
+started reported `llm_mode=real`, `stt_available=true`, `tts_available=true`.
+
+### Real-provider runs and corrections
+
+First credentialed run of `scripts/manual_real_provider_check.py`:
+
+```text
+LLM reply: Hello!
+LLM provider used: {'provider': 'groq', 'model': 'openai/gpt-oss-20b', 'streamed': True, 'text_len': 6}
+TTS status: 503
+STT status: 200 result: {'status': 'ok', 'text': '.', 'method': 'groq_whisper'}
+```
+
+Event inspection showed Gemini attempted with `gemini-3.8-flash`, then
+`llm_provider_failed` with `kind=unavailable, retryable=true, status=503`, then
+Groq succeeded. A direct query of the configured key's model list returned
+200 with IDs including `models/gemini-2.5-flash`, `models/gemini-2.5-pro`,
+`models/gemini-flash-latest`, and `models/gemini-3.1-flash-lite`; it did **not**
+include `gemini-3.8-flash`. `GEMINI_MODEL` was therefore changed to
+`gemini-2.5-flash` in `app/config.py`, `.env.example`, and the user's `.env`
+(the single model line only), and the server was restarted.
+
+Second credentialed run:
+
+```text
+session: manual-ec9900f310d24c1d
+LLM reply: Hello there!
+LLM provider used: {'provider': 'gemini', 'model': 'gemini-2.5-flash', 'streamed': True, 'text_len': 12}
+TTS status: 503
+STT status: 200 result: {'status': 'ok', 'text': '.', 'method': 'groq_whisper'}
+```
+
+Event inspection for that session:
+
+```text
+llm_provider_attempt {'provider': 'gemini', 'model': 'gemini-2.5-flash'}
+llm_provider_succeeded {'provider': 'gemini', 'model': 'gemini-2.5-flash', 'streamed': True, 'text_len': 12}
+audio_status: failed
+audio_error: tts_provider_error:http400
+audio_state_changed {'status': 'failed', 'error_code': 'tts_provider_error:http400'}
+delivery_attempt {'attempt': 1, 'trigger': 'completion'}
+stt_succeeded {'method': 'groq_whisper', 'text_len': 1}
+```
+
+A direct Groq TTS call returned HTTP 400 with
+`{"error":{"code":"model_terms_required", ... "The model canopylabs/orpheus-v1-english requires terms acceptance..."}}`.
+This is a provider-account requirement, not an application bug. TTS remains
+**Not validated with real Groq audio** until those terms are accepted in the
+Groq console. Text replies are unaffected and the browser SpeechSynthesis
+fallback remains available.
+
+### Real speech-to-text validation
+
+The first STT result (`.`) came from a synthetic beep, so it proved the
+endpoint and provider call but not meaningful transcription. A separate round
+trip was run: Gemini's native `gemini-2.5-flash-preview-tts` generated a short
+spoken sentence; the resulting PCM was wrapped as WAV and uploaded to KCA's
+`/api/speech/transcribe` (which sends it to Groq Whisper):
+
+```text
+gemini tts status 200
+stt status 200 result {'status': 'ok', 'text': 'Hello KCA Voice Check.', 'method': 'groq_whisper', 'error': None, 'error_code': None}
+```
+
+This is a genuine real-provider STT result. It used a separate, ad-hoc TTS call
+only to create test audio; it did not change KCA's Groq TTS configuration.
+
+### Defect found and fixed during credentialed validation
+
+The event log initially showed `delivery_attempt` (trigger `retry`) **before**
+`audio_state_changed`, because the one-second retry loop could deliver a
+persisted response while TTS was still being prepared. Added an in-memory
+`audio_pending` gate: `deliver_response` skips a response whose ID is still in
+that set, and `prepare_audio` adds/removes it around TTS plus the state write.
+After the fix, the real session above shows `audio_state_changed` followed by
+`delivery_attempt` with trigger `completion`. Added event-order assertions to
+`test_tts_success_replay_does_not_duplicate_messages` and
+`test_disconnect_during_tts_work_finishes_offline`. Full suite after the fix:
+**31 passed in 35.91s**.
+
+### Credentialed acceptance status update
+
+| ID | Status after credentialed runs |
+|---|---|
+| AC-13 typed message gets genuine LLM reply | **Pass (real)** — Gemini `gemini-2.5-flash`, streamed, reply received and persisted |
+| AC-14 recorded voice becomes text | **Pass (real)** — Groq Whisper returned an accurate transcript of generated speech; invalid/empty cases remain mocked |
+| AC-15 session context isolation | **Pass (mocked)**; real context path not separately exercised |
+| AC-16 assistant text becomes playable audio | **Not validated with real Groq TTS** — HTTP 400 `model_terms_required`; mocked path passed |
+| AC-17 stop/replay controls | **Pass (UI presence only)**; no real audible playback test |
+| AC-18 TTS failure preserves text | **Pass (real + mocked)** — real reply persisted with `audio_status=failed`, text intact |
+| AC-19/AC-20 disconnect during LLM/TTS | **Pass (mocked)**; real disconnect timing not repeated with credentials |
+| AC-21 reconnect restores audio state | **Pass (mocked)**; real session showed persisted failed audio state |
+| AC-22 lost ACK no duplicate | **Pass (mocked + browser)** |
+| AC-23/AC-24 transcript guarantees and UI | **Pass** as previously recorded |
+
+Provider model lists, terms, and quotas are account-specific and can change;
+these results describe only the credentials present in this workspace on
+2026-12-01.
+
+## UI/UX fixes (2026-12-01)
+
+Concrete user-visible fixes applied without touching the reliability protocol:
+
+- **Removed accidental latency:** the diagnostic processing-delay field defaulted
+  to `800 ms`, slowing every normal message. It now defaults to `0 ms`, lives
+  only in the developer panel, and is labelled "Diagnostic delay."
+- **Clear lifecycle status:** a live `voiceStatus` line now reflects typed send
+  ("On it…"), offline queueing, "Got it — thinking…", "Here's your reply.",
+  and reconnect restoration, instead of leaving stale "thinking" text.
+- **Friendly labels:** removed provider names ("Groq", "Whisper") from the main
+  UI. Connection labels read Connected / Offline · disconnected /
+  Reconnecting… / Back online · restored while keeping `restored` /
+  `disconnected` tokens for tests. Transcription method is shown in plain words
+  ("cloud" vs "this browser").
+- **Mic state:** mic button aria-label and visual state track listening; a
+  second press stops an active browser-SpeechRecognition session instead of
+  starting a duplicate.
+- **Replay clarity:** per-reply button says "Play reply" when generated audio
+  is ready, otherwise "Speak reply" (browser fallback); payload `audio_status`
+  is preserved.
+- **Mobile layout:** shortened header on small screens; second subtitle phrase
+  hidden on narrow viewports; verified `subtitle-extra` computes to
+  `display:none` at 390px width.
+
+### Verification after UI changes
+
+```text
+node --check static/app.js
+node scripts/browser_smoke.cjs        # synthetic mode, no keys in environment
+```
+
+Observed: **BROWSER SMOKE PASSED**, 11 checks, no page or console errors,
+reconnect p95 **158.7 ms**. A first attempt against the credentialled server
+failed step 3 because the smoke script asserts a **synthetic** reply; the app
+correctly showed a real Gemini reply. It is a test-setup issue, not a UI bug,
+and the smoke test is now documented to run with no keys in the environment.
+
+```text
+python -m pytest -q
+...............................                                          [100%]
+31 passed in 36.54s
+```

@@ -3,70 +3,84 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Keep the Conversation Alive</title>
+  <title>KCA — Keep the Conversation Alive</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
   <header class="topbar">
-    <div>
-      <h1>Keep the Conversation Alive</h1>
-      <p class="subtitle">Context &amp; pipeline reliability prototype &middot; synthetic messages only</p>
+    <div class="brand">
+      <div class="logo" aria-hidden="true">K</div>
+      <div>
+        <h1>KCA</h1>
+        <p class="subtitle">Talk or type. <span class="subtitle-extra">Your conversation keeps going.</span></p>
+      </div>
     </div>
-    <div class="session-box">
-      <span class="eyebrow">Session</span>
-      <code id="sessionId">...</code>
-      <span id="connectionBadge" class="badge state-reconnecting">reconnecting</span>
+    <div class="top-actions">
+      <span id="connectionBadge" class="badge state-reconnecting">Connecting…</span>
+      <button id="muteBtn" type="button" class="icon-btn" aria-label="Mute spoken replies" title="Mute spoken replies">🔊</button>
     </div>
   </header>
 
-  <main class="layout">
-    <section class="panel conversation-panel">
-      <div class="panel-head">
-        <div>
-          <h2>Conversation</h2>
-          <p class="hint">Durable turns restored from SQLite after reconnect.</p>
+  <main class="voice-layout">
+    <section class="voice-card">
+      <div class="mic-zone">
+        <button id="micBtn" type="button" class="mic-btn" aria-label="Start or stop voice input">
+          <span class="mic-icon" aria-hidden="true">🎙️</span>
+        </button>
+        <p id="voiceStatus" class="voice-status" aria-live="polite">Tap the microphone and start talking.</p>
+        <p id="voiceMethod" class="voice-method">Voice is optional — you can type below.</p>
+        <button id="stopBtn" type="button" class="stop-btn hidden">Stop speaking</button>
+      </div>
+
+      <div id="recognizedArea" class="recognized-area hidden">
+        <span class="eyebrow">I heard</span>
+        <textarea id="recognizedText" rows="2" maxlength="1000"
+          aria-label="Recognized speech — edit before sending if needed"></textarea>
+        <div class="button-row">
+          <button id="sendRecognizedBtn" type="button" class="primary">Send this</button>
+          <button id="cancelRecognizedBtn" type="button">Discard</button>
         </div>
+      </div>
+
+      <div class="conversation-head">
+        <h2>Conversation</h2>
         <span id="turnCount" class="muted">0 turns</span>
       </div>
 
       <div id="conversation" class="conversation">
-        <p id="emptyState" class="empty">No durable turns yet. Send a synthetic message or finalize a transcript.</p>
-      </div>
-
-      <div id="provisionalArea" class="provisional-area hidden">
-        <span class="tag tag-provisional">provisional &middot; not committed</span>
-        <p id="provisionalText"></p>
+        <p id="emptyState" class="empty">Nothing here yet. Say hello or type a message.</p>
       </div>
 
       <form id="composer" class="composer">
-        <label for="messageInput">Synthetic message</label>
-        <textarea id="messageInput" maxlength="1000" rows="2"
-          placeholder="Type a synthetic message. Sending while disconnected queues it for retry."></textarea>
+        <label for="messageInput">Or type a message</label>
         <div class="composer-row">
-          <label class="inline-field">Processing delay
-            <input id="delayInput" type="number" min="0" max="10000" step="100" value="800">
-            ms
-          </label>
-          <button id="submitBtn" type="submit" class="primary">Send message</button>
+          <input id="messageInput" type="text" maxlength="1000"
+            placeholder="Type your message…" autocomplete="off">
+          <button id="submitBtn" type="submit" class="primary">Send</button>
         </div>
       </form>
     </section>
+  </main>
 
-    <aside class="side-column">
+  <details id="devPanel" class="dev-panel">
+    <summary>Technical details &amp; recovery controls</summary>
+    <div class="dev-grid">
       <section class="panel">
         <h2>Connection &amp; recovery</h2>
+        <p class="eyebrow">Session</p>
+        <code id="sessionId">...</code>
+        <label class="inline-field">Diagnostic delay
+          <input id="delayInput" type="number" min="0" max="10000" step="100" value="0">
+          ms
+        </label>
         <div class="button-row">
           <button id="disconnectBtn" type="button" class="danger">Disconnect</button>
           <button id="reconnectBtn" type="button">Reconnect</button>
         </div>
-        <p class="hint">
-          Disconnect, send a message while offline, then reconnect. The client
-          retries the same message ID and the server accepts it once.
-        </p>
         <label class="check">
           <input id="dropAck" type="checkbox">
-          Drop the next ACK (tests server retry and client deduplication)
+          Drop the next ACK (tests retry and deduplication)
         </label>
         <p id="recoveryStatus" class="recovery-status">Not restored yet.</p>
       </section>
@@ -82,6 +96,10 @@
           <button id="repeatFinalizeBtn" type="button" disabled>Repeat last finalize</button>
         </div>
         <p id="transcriptState" class="hint">No provisional update yet.</p>
+        <div id="provisionalArea" class="provisional-area hidden">
+          <span class="tag tag-provisional">provisional · not committed</span>
+          <p id="provisionalText"></p>
+        </div>
       </section>
 
       <section class="panel log-panel">
@@ -94,8 +112,8 @@
         </div>
         <ol id="eventLog" class="event-log"></ol>
       </section>
-    </aside>
-  </main>
+    </div>
+  </details>
 
   <script src="/static/app.js"></script>
 </body>

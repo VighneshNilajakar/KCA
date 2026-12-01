@@ -457,3 +457,41 @@ been assumed in this document.
     synthetic speech if time permits.
 -   Record any deviation from this intent in `evidence.md`, including
     why the scope changed.
+
+## 13. Explicit amendment — real AI and voice extension (2026-12-01)
+
+The original brief above is retained unchanged. A later user directive
+materially expanded the scope: add a real LLM, microphone speech-to-text,
+generated speech output, and a friendly non-technical interface while keeping
+the reliability architecture intact. This section is the explicit amendment
+required by sections 10 and 12 of the original brief.
+
+### What changed
+
+-   The LLM, STT, and TTS features described in sections 2–4 of the upgrade
+    directive are now in scope. The product may behave as a small voice
+    assistant when credentials are configured.
+-   New acceptance targets (in addition to AC-01–AC-12, which are unchanged):
+    a genuine LLM reply for a typed message; transcription of recorded audio;
+    exactly-once finalization of the transcript; session-isolated context;
+    playable assistant audio with replay/stop/mute; text survives TTS failure;
+    work continues through disconnect during LLM or TTS processing; audio
+    state is restored on reconnect; a lost ACK creates no duplicate message.
+-   Synthetic replies remain the default when no API key is configured so the
+    offline reliability suite is reproducible without paid access.
+
+### What did not change
+
+-   The Context and pipeline track, the durability and acknowledgement rules,
+    the eight failure scenarios, and the honesty requirements (targets are not
+    results; unrun tests are **Not run**).
+-   The core guarantee still applies only while the backend process remains
+    alive. Process-crash recovery, exactly-once delivery, zero data loss,
+    production deployment, authentication, and hardware integration remain
+    out of scope.
+-   No private recordings, credentials, or client data may be used in tests or
+    evidence. Real-provider results are only claimable after an actual run
+    with the user's own keys and must be recorded in `evidence.md`.
+
+The upgrade directive explicitly said to keep this file intact unless a
+material scope change required an amendment; that condition was met here.

@@ -20,11 +20,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+import httpx
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from .ai import build_chat_messages, create_llm
+from .config import Settings
 from .db import Database, utc_now
+from .speech import SpeechError, SpeechService, validate_upload
 
 logger = logging.getLogger("kca")
 
@@ -38,6 +42,7 @@ DELAY_MAX_MS = 10_000
 MAX_FRAME_BYTES = 32_768
 MAX_CONCURRENT_WORK = 4
 RETRY_INTERVAL_SECONDS = 1.0
+MAX_CACHED_AUDIO = 64
 
 
 class ProtocolError(Exception):
@@ -167,6 +172,8 @@ def pending_response_record(turn: dict[str, Any]) -> dict[str, Any]:
         "text": response["text"],
         "created_at": response["created_at"],
         "delivery_attempts": response["delivery_attempts"],
+        "audio_status": response.get("audio_status", "none"),
+        "audio_url": response.get("audio_url"),
     }
 
 
@@ -211,6 +218,10 @@ async def deliver_response(
     turn = db.get_turn(session_id, client_message_id)
     if not turn or not turn["response"] or turn["response"]["acknowledged"]:
         return
+    # Do not let the periodic retry loop deliver a response while its audio
+    # state is still being prepared: text first, then audio state, then delivery.
+    if turn["response"]["response_id"] in app.state.audio_pending:
+        return
 
     attempt = db.record_delivery_attempt(session_id, client_message_id, trigger)
     if attempt is None:
@@ -225,6 +236,8 @@ async def deliver_response(
         "response_created_at": turn["response"]["created_at"],
         "delivery_attempt": attempt,
         "delivery_trigger": trigger,
+        "audio_status": turn["response"].get("audio_status", "none"),
+        "audio_url": turn["response"].get("audio_url"),
     }
     sent = await manager.broadcast(session_id, payload)
     db.log_event(
@@ -236,6 +249,65 @@ async def deliver_response(
     )
 
 
+def make_llm_event_sink(
+    db: Database, session_id: str, client_message_id: str
+):
+    """Provider diagnostics only: never includes keys or conversation text."""
+
+    def emit(event_type: str, detail: dict) -> None:
+        db.log_event(
+            session_id,
+            event_type,
+            client_message_id=client_message_id,
+            detail=detail,
+        )
+
+    return emit
+
+
+async def prepare_audio(
+    app: FastAPI,
+    session_id: str,
+    response_id: str,
+    response_text: str,
+) -> dict | None:
+    """Generate optional speech after the text is durable; never replaces it."""
+    db: Database = app.state.db
+    settings: Settings = app.state.settings
+    speech: SpeechService = app.state.speech
+    app.state.audio_pending.add(response_id)
+    try:
+        if not settings.tts_enabled:
+            status, content_type, error = "disabled", None, None
+        elif not speech.tts_available:
+            status, content_type, error = "unavailable", None, "tts_unavailable"
+        else:
+            try:
+                audio = await speech.synthesize(response_text, response_id)
+                cache = app.state.audio_cache
+                cache.pop(response_id, None)
+                cache[response_id] = audio
+                while len(cache) > MAX_CACHED_AUDIO:
+                    cache.pop(next(iter(cache)))
+                status, content_type, error = "ready", audio.content_type, None
+            except SpeechError as exc:
+                suffix = f":http{exc.status}" if exc.status else ""
+                status, content_type, error = "failed", None, f"{exc.code}{suffix}"
+            except Exception as exc:  # text response must survive audio failure
+                logger.exception("TTS failed for %s", response_id)
+                status, content_type, error = "failed", None, type(exc).__name__
+
+        return db.set_audio_state(
+            session_id,
+            response_id,
+            status,
+            content_type=content_type,
+            error=error,
+        )
+    finally:
+        app.state.audio_pending.discard(response_id)
+
+
 async def process_turn(
     app: FastAPI,
     session_id: str,
@@ -245,6 +317,7 @@ async def process_turn(
     """Independent work: does not depend on the originating connection."""
     db: Database = app.state.db
     manager: ConnectionManager = app.state.manager
+    settings: Settings = app.state.settings
     try:
         async with app.state.work_semaphore:
             turn = db.mark_processing(session_id, client_message_id)
@@ -263,12 +336,34 @@ async def process_turn(
             if processing_delay_ms:
                 await asyncio.sleep(processing_delay_ms / 1000.0)
 
-            response_id = str(uuid.uuid4())
-            response_text = synthetic_response_text(
-                turn["user_text"], client_message_id
+            prior_turns = [
+                item
+                for item in db.list_turns(session_id)
+                if item["client_message_id"] != client_message_id
+            ]
+            messages = build_chat_messages(
+                prior_turns, turn["user_text"], settings.llm_context_turns
             )
+            result = await app.state.llm.generate(
+                messages,
+                on_event=make_llm_event_sink(db, session_id, client_message_id),
+                user_text=turn["user_text"],
+                client_message_id=client_message_id,
+            )
+            db.log_event(
+                session_id,
+                "llm_completed",
+                client_message_id=client_message_id,
+                detail={
+                    "provider": result.provider,
+                    "model": result.model,
+                    "streamed": result.streamed,
+                },
+            )
+
+            response_id = str(uuid.uuid4())
             persisted = db.persist_response(
-                session_id, client_message_id, response_id, response_text
+                session_id, client_message_id, response_id, result.text
             )
             if persisted is None:
                 return
@@ -281,6 +376,9 @@ async def process_turn(
                     "client_message_id": client_message_id,
                     "status": "response_ready",
                 },
+            )
+            await prepare_audio(
+                app, session_id, response_id, result.text
             )
             await deliver_response(
                 app, session_id, client_message_id, "completion"
@@ -491,20 +589,41 @@ async def lifespan(app: FastAPI):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await app.state.http_client.aclose()
 
 
-def create_app(db_path: str | Path | None = None) -> FastAPI:
+def create_app(
+    db_path: str | Path | None = None,
+    *,
+    settings: Settings | None = None,
+    llm: object | None = None,
+    speech: object | None = None,
+) -> FastAPI:
     resolved_db_path = db_path or os.environ.get("KCA_DB_PATH") or DEFAULT_DB_PATH
     db = Database(resolved_db_path)
     manager = ConnectionManager()
+    resolved_settings = settings or Settings.from_env()
+    http_client = httpx.AsyncClient(timeout=resolved_settings.tts_timeout_seconds)
+    resolved_llm = llm if llm is not None else create_llm(
+        resolved_settings, http_client=http_client
+    )
+    resolved_speech = speech if speech is not None else SpeechService(
+        resolved_settings, http_client=http_client
+    )
 
     app = FastAPI(
         title="Keep the Conversation Alive",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     app.state.db = db
     app.state.manager = manager
+    app.state.settings = resolved_settings
+    app.state.http_client = http_client
+    app.state.llm = resolved_llm
+    app.state.speech = resolved_speech
+    app.state.audio_cache = {}
+    app.state.audio_pending = set()
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -519,7 +638,108 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             "time": utc_now(),
             "retry_interval_seconds": RETRY_INTERVAL_SECONDS,
             "max_concurrent_work": MAX_CONCURRENT_WORK,
+            "llm_mode": "real" if (
+                app.state.settings.gemini_api_key or app.state.settings.groq_api_key
+            ) else "synthetic",
+            "stt_available": app.state.speech.stt_available,
+            "tts_available": app.state.speech.tts_available,
         }
+
+    @app.get("/api/voice/config")
+    async def voice_config() -> dict[str, Any]:
+        """Public capability flags. Never returns API keys."""
+        return app.state.settings.public_dict()
+
+    @app.post("/api/speech/transcribe")
+    async def transcribe_audio(
+        audio: UploadFile = File(...), session_id: str = ""
+    ) -> dict[str, Any]:
+        try:
+            session_id = require_session_id(session_id)
+        except ProtocolError as error:
+            raise HTTPException(status_code=400, detail=error.message) from error
+        settings: Settings = app.state.settings
+        speech: SpeechService = app.state.speech
+        data = await audio.read(settings.max_audio_bytes + 1)
+        try:
+            validate_upload(data, audio.content_type or "", settings.max_audio_bytes)
+        except SpeechError as exc:
+            db.log_event(
+                session_id,
+                "stt_failed",
+                detail={"error_code": exc.code, "size": len(data)},
+            )
+            return {
+                "status": "error",
+                "text": "",
+                "method": "none",
+                "error": exc.message,
+                "error_code": exc.code,
+            }
+        db.log_event(
+            session_id,
+            "stt_requested",
+            detail={
+                "content_type": (audio.content_type or "")[:80],
+                "size": len(data),
+                "method": "groq_whisper" if speech.stt_available else "browser",
+            },
+        )
+        result = await speech.transcribe(
+            data, audio.content_type or "", audio.filename or "recording.webm"
+        )
+        db.log_event(
+            session_id,
+            "stt_succeeded" if result.status == "ok" else "stt_failed",
+            detail={
+                "method": result.method,
+                "text_len": len(result.text),
+                "error_code": result.error_code,
+            },
+        )
+        return {
+            "status": result.status,
+            "text": result.text,
+            "method": result.method,
+            "error": result.error,
+            "error_code": result.error_code,
+        }
+
+    @app.get("/api/audio/{response_id}")
+    async def get_audio(response_id: str, session_id: str = "") -> Response:
+        try:
+            session_id = require_session_id(session_id)
+            require_id(response_id, "response_id")
+        except ProtocolError as error:
+            raise HTTPException(status_code=400, detail=error.message) from error
+        turn = db.get_turn_by_response(session_id, response_id)
+        if turn is None or not turn["response"]:
+            raise HTTPException(status_code=404, detail="Response not found.")
+        audio = app.state.audio_cache.get(response_id)
+        if audio is None:
+            speech: SpeechService = app.state.speech
+            if not speech.tts_available:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Speech output is not available; the text reply is still here.",
+                )
+            try:
+                audio = await speech.synthesize(turn["response"]["text"], response_id)
+            except SpeechError as exc:
+                raise HTTPException(status_code=503, detail=exc.message) from exc
+            app.state.audio_cache[response_id] = audio
+            db.log_event(
+                session_id,
+                "audio_state_changed",
+                client_message_id=turn["client_message_id"],
+                response_id=response_id,
+                detail={"status": "ready_on_demand"},
+            )
+        return Response(
+            content=audio.content,
+            media_type=audio.content_type,
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
 
     def validated_session(session_id: str) -> str:
         try:

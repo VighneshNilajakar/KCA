@@ -9,6 +9,7 @@ import httpx
 import pytest
 import uvicorn
 
+from app.config import Settings
 from app.main import create_app
 
 from helpers import LiveServer
@@ -20,10 +21,8 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-@pytest.fixture(scope="session")
-def live_server(tmp_path_factory: pytest.TempPathFactory) -> LiveServer:
-    db_path = tmp_path_factory.mktemp("kca-db") / "test.db"
-    app = create_app(db_path)
+def start_server(app, db_path: Path) -> LiveServer:
+    """Start a real Uvicorn server in a daemon thread for protocol tests."""
     port = _free_port()
     config = uvicorn.Config(
         app,
@@ -53,11 +52,27 @@ def live_server(tmp_path_factory: pytest.TempPathFactory) -> LiveServer:
         thread.join(timeout=5)
         raise RuntimeError(f"test server did not start: {last_error}")
 
-    yield LiveServer(
+    server_handle = (server, thread)
+
+    class ManagedServer(LiveServer):
+        def stop(self) -> None:
+            server_handle[0].should_exit = True
+            server_handle[1].join(timeout=10)
+
+    return ManagedServer(
         base_url=base_url,
         ws_url=f"ws://127.0.0.1:{port}/ws",
         db_path=Path(db_path),
     )
 
-    server.should_exit = True
-    thread.join(timeout=10)
+
+@pytest.fixture(scope="session")
+def live_server(tmp_path_factory: pytest.TempPathFactory) -> LiveServer:
+    db_path = tmp_path_factory.mktemp("kca-db") / "test.db"
+    offline = Settings.from_env().with_overrides(gemini_api_key="", groq_api_key="")
+    app = create_app(db_path, settings=offline)
+    server = start_server(app, db_path)
+    try:
+        yield server
+    finally:
+        server.stop()  # type: ignore[attr-defined]
