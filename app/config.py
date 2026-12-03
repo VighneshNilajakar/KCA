@@ -84,7 +84,8 @@ class Settings:
     llm_provider: str = "gemini"
     gemini_api_key: str = ""
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_alt_model: str = ""
     groq_api_key: str = ""
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_model: str = "openai/gpt-oss-20b"
@@ -92,6 +93,30 @@ class Settings:
     llm_max_tokens: int = 300
     llm_context_turns: int = 8
     llm_stream: bool = True
+    llm_max_retries: int = 1
+    llm_retry_base_seconds: float = 0.25
+    llm_retry_max_seconds: float = 2.0
+    llm_retry_jitter_seconds: float = 0.25
+    llm_budget_seconds: float = 30.0
+    llm_circuit_failure_threshold: int = 3
+    llm_circuit_cooldown_seconds: float = 60.0
+    llm_daily_quota_cooldown_seconds: float = 300.0
+
+    rate_limit_window_seconds: float = 60.0
+    messages_per_session: int = 5
+    messages_per_ip: int = 10
+    stt_per_session: int = 5
+    stt_per_ip: int = 5
+    tts_per_session: int = 10
+    tts_per_ip: int = 10
+    provisional_per_session: int = 60
+    provisional_per_ip: int = 120
+    ws_handshakes_per_ip: int = 30
+    ws_connections_per_ip: int = 3
+    ws_connections_per_session: int = 3
+    pending_per_session: int = 2
+    pending_global: int = 20
+    trust_proxy_headers: bool = False
 
     stt_enabled: bool = True
     groq_stt_base_url: str = "https://api.groq.com/openai/v1"
@@ -115,7 +140,8 @@ class Settings:
                 "GEMINI_BASE_URL",
                 "https://generativelanguage.googleapis.com/v1beta/openai",
             ),
-            gemini_model=_get("GEMINI_MODEL", "gemini-2.5-flash"),
+            gemini_model=_get("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+            gemini_alt_model=_get("GEMINI_ALT_MODEL"),
             groq_api_key=_get("GROQ_API_KEY"),
             groq_base_url=_get("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
             groq_model=_get("GROQ_MODEL", "openai/gpt-oss-20b"),
@@ -129,6 +155,55 @@ class Settings:
                 "LLM_CONTEXT_TURNS", 8, minimum=1, maximum=40
             ),
             llm_stream=_get_bool("LLM_STREAM", True),
+            llm_max_retries=_get_int("LLM_MAX_RETRIES", 1, minimum=0, maximum=3),
+            llm_retry_base_seconds=_get_float(
+                "LLM_RETRY_BASE_SECONDS", 0.25, minimum=0.0, maximum=10.0
+            ),
+            llm_retry_max_seconds=_get_float(
+                "LLM_RETRY_MAX_SECONDS", 2.0, minimum=0.0, maximum=30.0
+            ),
+            llm_retry_jitter_seconds=_get_float(
+                "LLM_RETRY_JITTER_SECONDS", 0.25, minimum=0.0, maximum=5.0
+            ),
+            llm_budget_seconds=_get_float(
+                "LLM_BUDGET_SECONDS", 30.0, minimum=2.0, maximum=180.0
+            ),
+            llm_circuit_failure_threshold=_get_int(
+                "LLM_CIRCUIT_FAILURE_THRESHOLD", 3, minimum=1, maximum=20
+            ),
+            llm_circuit_cooldown_seconds=_get_float(
+                "LLM_CIRCUIT_COOLDOWN_SECONDS", 60.0, minimum=1.0, maximum=86400.0
+            ),
+            llm_daily_quota_cooldown_seconds=_get_float(
+                "LLM_DAILY_QUOTA_COOLDOWN_SECONDS", 300.0, minimum=30.0, maximum=86400.0
+            ),
+            rate_limit_window_seconds=_get_float(
+                "RATE_LIMIT_WINDOW_SECONDS", 60.0, minimum=1.0, maximum=3600.0
+            ),
+            messages_per_session=_get_int("MESSAGES_PER_SESSION", 5, minimum=1, maximum=1000),
+            messages_per_ip=_get_int("MESSAGES_PER_IP", 10, minimum=1, maximum=1000),
+            stt_per_session=_get_int("STT_PER_SESSION", 5, minimum=1, maximum=1000),
+            stt_per_ip=_get_int("STT_PER_IP", 5, minimum=1, maximum=1000),
+            tts_per_session=_get_int("TTS_PER_SESSION", 10, minimum=1, maximum=1000),
+            tts_per_ip=_get_int("TTS_PER_IP", 10, minimum=1, maximum=1000),
+            provisional_per_session=_get_int(
+                "PROVISIONAL_PER_SESSION", 60, minimum=1, maximum=10000
+            ),
+            provisional_per_ip=_get_int(
+                "PROVISIONAL_PER_IP", 120, minimum=1, maximum=10000
+            ),
+            ws_handshakes_per_ip=_get_int(
+                "WS_HANDSHAKES_PER_IP", 30, minimum=1, maximum=1000
+            ),
+            ws_connections_per_ip=_get_int(
+                "WS_CONNECTIONS_PER_IP", 3, minimum=1, maximum=1000
+            ),
+            ws_connections_per_session=_get_int(
+                "WS_CONNECTIONS_PER_SESSION", 3, minimum=1, maximum=1000
+            ),
+            pending_per_session=_get_int("PENDING_PER_SESSION", 2, minimum=1, maximum=1000),
+            pending_global=_get_int("PENDING_GLOBAL", 20, minimum=1, maximum=10000),
+            trust_proxy_headers=_get_bool("TRUST_PROXY_HEADERS", False),
             stt_enabled=_get_bool("STT_ENABLED", True),
             groq_stt_base_url=_get(
                 "GROQ_STT_BASE_URL", "https://api.groq.com/openai/v1"
@@ -162,6 +237,10 @@ class Settings:
         return {
             "llm_mode": "real" if (self.gemini_api_key or self.groq_api_key) else "synthetic",
             "llm_primary": self.llm_provider,
+            "llm_model": self.gemini_model if self.llm_provider != "groq" else self.groq_model,
+            "llm_fallback_model": (
+                self.groq_model if self.llm_provider != "groq" else self.gemini_model
+            ),
             "stt_enabled": self.stt_enabled,
             "stt_available": bool(self.stt_enabled and self.groq_api_key),
             "stt_model": self.groq_stt_model,

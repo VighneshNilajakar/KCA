@@ -389,6 +389,16 @@ function renderConversation() {
     text.textContent = turn.user_text || "(no text)";
     article.appendChild(text);
 
+    if (turn.failure && !turn.response) {
+      const failure = document.createElement("div");
+      failure.className = "response failure";
+      const failureText = document.createElement("p");
+      failureText.className = "response-text";
+      failureText.textContent = turn.failure;
+      failure.appendChild(failureText);
+      article.appendChild(failure);
+    }
+
     if (turn.response) {
       const response = document.createElement("div");
       response.className = "response";
@@ -546,9 +556,16 @@ function onRequestStatus(message) {
   const turn = state.turns.get(message.client_message_id);
   if (turn) {
     turn.status = message.status;
+    if (message.status === "failed") {
+      turn.failure = message.message || "I couldn't finish that reply. Please try again.";
+      setVoiceStatus(turn.failure);
+    }
     renderConversation();
   }
-  logEvent("request_status", { status: message.status }, {
+  logEvent(message.status === "failed" ? "request_failed" : "request_status", {
+    status: message.status,
+    failure_category: message.failure_category || null,
+  }, {
     client_message_id: message.client_message_id,
   });
 }
@@ -652,12 +669,21 @@ function handleMessage(message) {
         client_message_id: message.turn_id,
       });
       break;
-    case "error":
+    case "error": {
+      const friendly = {
+        rate_limited: "You're sending messages too quickly. Please wait a moment.",
+        capacity_full: "I'm busy right now. Please try again in a moment.",
+        connection_limit: "Too many connections. Please close another window and try again.",
+      };
+      const text = friendly[message.code] || message.message || "Something went wrong.";
+      if (friendly[message.code]) setVoiceStatus(text);
       logEvent("server_error", {
         code: message.code,
-        message: message.message,
+        message: text,
+        retry_after_seconds: message.retry_after_seconds || null,
       });
       break;
+    }
     default:
       logEvent("unknown_server_message", { type: String(message.type) });
   }

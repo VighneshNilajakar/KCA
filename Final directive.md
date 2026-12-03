@@ -344,3 +344,45 @@ Verified: `node --check`, `python -m pytest -q` 31 passed, browser smoke
 p95 105.9 ms, Playwright no-overflow checks at 320/390/768/1080/1280/1920/1000px.
 Screenshots cannot be rendered back to this model, so layout was verified
 numerically, not visually.
+
+## 11. Quota management, fallback and abuse-control directive
+
+### Directive supplied
+
+The user supplied a detailed engineering directive to investigate intermittent
+"language service" failures, verify Google's current rate-limit/model
+behaviour, fix Gemini configuration and provider error handling, implement
+bounded retry/fallback/circuit breaking, add server-side abuse protection,
+preserve all KCA reliability guarantees, add deterministic mocked tests, and
+document evidence. Constraints: no Redis/Kafka/microservices, no GitHub push,
+no Render deployment, no credential exposure, no live load test, and synthetic
+mode must keep working.
+
+### Implemented and checked
+
+- Audited actual code and events first: 5 Gemini 429s with Groq fallback
+  successes in local history; deprecated `gemini-2.5-flash`; discarded error
+  bodies; no admission control.
+- Added `app/admission.py` and rewrote `app/ai.py`; integrated both in
+  `app/main.py` with persisted `failed` turns, HTTP 429/WebSocket error codes,
+  and refunds. Model-aware payloads omit custom sampling for Gemini 3.x/4.x.
+- Added `tests/test_provider_resilience.py` and `tests/test_abuse_control.py`
+  plus integration additions. Focused: 14/14 and 10/10. Full: **58 passed in
+  43.53s**. `compileall` and `node --check` OK. Browser smoke passed, p95
+  **110.9 ms**.
+- Manual, opt-in, single live check verified Gemini `gemini-3.5-flash-lite`
+  inference and reported the sanitized event details. No fallback was invoked
+  live, so real fallback is **Not run** and only mocked.
+
+### Corrections made during this work
+
+| Check | Issue | Correction |
+|---|---|---|
+| Browser smoke after adding admission | 12 handshake limit produced HTTP 403 during ten reconnect trials | Default raised to 30; rerun passed |
+| Existing regression suite | Production-style quotas blocked many test messages from one IP | Test fixtures use relaxed limits; dedicated low-limit server for abuse tests |
+| Provider policy | 404 invalid model stopped all fallback | Now falls back to another provider without a same-provider retry |
+| Structured error parsing | Sanitizer replaced hyphens in request IDs and preferred generic error code | Preserved safe hyphens and preferred specific `ErrorInfo.reason` |
+| Circuit breaker test | Threshold semantics initially misasserted | Test now verifies two failures open, skipped probe while open, half-open recovery |
+| Manual script | Could print only success path | Now reports sanitized failure category and skips voice checks on failure |
+
+All changes are local and uncommitted; no push or deployment was performed.

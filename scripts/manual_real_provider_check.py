@@ -66,7 +66,17 @@ async def main() -> int:
     print("session:", session_id)
     message_id = str(uuid.uuid4())
     health = httpx.get(f"{BASE}/api/health", timeout=10).json()
-    print("health:", health)
+    voice = httpx.get(f"{BASE}/api/voice/config", timeout=10).json()
+    print("health:", {
+        key: health.get(key)
+        for key in ("status", "llm_mode", "stt_available", "tts_available", "pending_work")
+    })
+    print("configured models:", {
+        key: voice.get(key) for key in ("llm_primary", "llm_model", "llm_fallback_model")
+    })
+    if not (voice.get("stt_available") or voice.get("tts_available")):
+        print("NOT RUN: no real provider is configured on this server.")
+        return 2
 
     async with ws_connect(WS, open_timeout=10, close_timeout=10) as websocket:
         await websocket.send(json.dumps({"type": "hello", "session_id": session_id}))
@@ -84,28 +94,49 @@ async def main() -> int:
             and m.get("turn", {}).get("client_message_id") == message_id,
         )
         print("accepted:", accepted["turn"]["status"])
-        response = await recv_until(
+        outcome = await recv_until(
             websocket,
-            lambda m: m.get("type") == "response"
-            and m.get("client_message_id") == message_id,
+            lambda m: (
+                m.get("type") == "response"
+                and m.get("client_message_id") == message_id
+            ) or (
+                m.get("type") == "request_status"
+                and m.get("client_message_id") == message_id
+                and m.get("status") == "failed"
+            ),
             timeout=60,
         )
-        print("LLM reply:", response["text"])
-        await websocket.send(json.dumps({
-            "type": "ack",
-            "session_id": session_id,
-            "response_id": response["response_id"],
-        }))
+        if outcome.get("type") == "response":
+            print("LLM reply:", outcome["text"])
+            await websocket.send(json.dumps({
+                "type": "ack",
+                "session_id": session_id,
+                "response_id": outcome["response_id"],
+            }))
+        else:
+            print("LLM outcome: FAILED")
+            print("user-facing message:", outcome.get("message"))
+            print("sanitized category:", outcome.get("failure_category"))
 
     events = httpx.get(
         f"{BASE}/api/sessions/{session_id}/events",
         params={"limit": 1000}, timeout=10,
     ).json()["events"]
+    for event in events:
+        if event["type"] in {
+            "llm_provider_attempt", "llm_provider_succeeded", "llm_provider_failed",
+            "llm_provider_retry", "llm_provider_circuit_open", "llm_fallback",
+            "llm_rate_limited", "llm_unavailable", "request_admission_rejected",
+        }:
+            print(event["type"], event.get("detail"))
     successes = [event for event in events if event["type"] == "llm_provider_succeeded"]
     print("LLM provider used:", successes[-1]["detail"] if successes else "none recorded")
+    if outcome.get("type") != "response":
+        print("NOT RUN: voice checks skipped because no text response was produced.")
+        return 1
 
     audio = httpx.get(
-        f"{BASE}/api/audio/{response['response_id']}",
+        f"{BASE}/api/audio/{outcome['response_id']}",
         params={"session_id": session_id}, timeout=60,
     )
     print("TTS status:", audio.status_code, "content-type:", audio.headers.get("content-type"))

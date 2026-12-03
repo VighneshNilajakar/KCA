@@ -311,6 +311,12 @@ img, svg, canvas, video, iframe { max-width: 100%; height: auto; }
   border-radius: 0 12px 12px 0;
 }
 
+.response.failure {
+  border-left-color: var(--danger);
+  background: #fef3f2;
+  color: var(--danger);
+}
+
 .response-head { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
 .response-text { font-size: 15px; }
 

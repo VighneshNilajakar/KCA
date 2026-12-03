@@ -593,3 +593,113 @@ badge on top-right. Observed widths (chat/dev): 320px→300px single col;
 test server was stopped afterward; no server remains listening. This is a
 numeric layout check, not a visual image inspection (this environment cannot
 render screenshots back to the model).
+
+## Engineering directive: quota management, fallback and abuse control (2026-12-03)
+
+### Audit and root causes
+
+- Baseline before changes: `git status` clean, **31 tests passed**.
+- Local `data/kca.db` event history: 5 `llm_provider_failed` events with
+  `kind=rate_limit, status=429`, and 6 `llm_provider_succeeded` events via
+  Groq. This established that 429s occur, but the generic reply only appears
+  when all configured providers fail; it is not by itself proof of an attack
+  or quota exhaustion.
+- Google docs consulted: rate limits are per **project** (RPM/TPM/RPD and
+  spend-based for applicable tiers), RPD resets at midnight Pacific, and
+  `models.list` 200 does not prove inference eligibility. `gemini-2.5-flash`
+  is deprecated and routes to `gemini-3.5-flash-lite`. Custom
+  `temperature`/`top_p`/`top_k` are ignored on Gemini 3.6+/4 and deprecated.
+- ◪ Earlier in this workspace, the same key rejected `gemini-3.8-flash` and
+  succeeded with `gemini-2.5-flash`; that older model is now deprecated, so
+  the explicit current default became `gemini-3.5-flash-lite`.
+- Code defects found: provider bodies discarded, every 429 treated alike, no
+  `Retry-After`, no bounded retry/circuit breaker, custom temperature sent to
+  all models, non-retryable 404/400 stopped fallback, and provider failure was
+  persisted as a normal assistant response. No admission control existed:
+  only an active-task semaphore, with unbounded accepted/queued work and no
+  per-session/IP, WebSocket, STT or TTS limits.
+
+### Implemented
+
+- `app/config.py`: current Gemini default, optional `GEMINI_ALT_MODEL`, retry,
+  circuit-breaker and abuse-control environment variables.
+- `app/ai.py`: structured error parsing (RPM/TPM/RPD/spend/capacity, request
+  ID, error code, retry delay), model-aware payloads, one bounded retry with
+  jitter and `Retry-After`, per-provider circuit breaker, fallback policy,
+  sanitized events, and explicit `LLMResult.failed` for all-provider failure.
+- `app/admission.py`: sliding-window quotas, bounded pending reservations,
+  refunds, peer-IP handling with explicit proxy trust flag, and lazy cleanup.
+- `app/main.py`: admission before persistence/scheduling, duplicate-ID quota
+  refunds, HTTP 429 + `Retry-After`, WebSocket error codes, handshake and
+  connection limits, release of reservations on completion/failure/cancel,
+  and persisted `failed` turn state with a friendly UI message instead of a
+  fake assistant reply.
+- `static/app.js` / `style.css`: friendly rate-limit/failure messages and a
+  distinct failure bubble; no provider internals shown to ordinary users.
+- `scripts/manual_real_provider_check.py`: opt-in, reports configured model,
+  sanitized provider events, failure category, and skips voice checks if no
+  text response was produced.
+
+### Actual test results
+
+```text
+python -m compileall -q app tests scripts        # OK
+node --check static/app.js                      # OK
+python -m pytest -q                             # 58 passed in 43.53s
+```
+
+New mocked test files: `tests/test_provider_resilience.py` (14 tests) and
+`tests/test_abuse_control.py` (10 tests), plus three additions to
+`test_voice_pipeline.py`. Focused runs: provider 14 passed, abuse 10 passed.
+
+Browser smoke (keyless server, no keys in environment):
+
+```text
+BROWSER SMOKE PASSED, 11 checks
+browser reconnect p95 = 110.9 ms
+no page or console errors
+```
+
+A first smoke run failed at step 9 with the new default
+`WS_HANDSHAKES_PER_IP=12`: the server log showed 12 accepted WebSocket
+handshakes followed by HTTP 403 for the reconnect trials. Default was raised
+to **30** and the rerun passed. This is a real observed correction; the
+starting default of 12 was too restrictive for the documented ten-trial demo.
+
+### Manual credentialed check (one chat turn only; no load test)
+
+```text
+session: manual-90f6752da95943de
+health: llm_mode=real, stt_available=True, tts_available=True, pending_work=0
+configured models: llm_primary=gemini, llm_model=gemini-3.5-flash-lite,
+                   llm_fallback_model=openai/gpt-oss-20b
+LLM reply: Hello there! How can I help you today?
+llm_provider_attempt  {provider: gemini, model: gemini-3.5-flash-lite, attempt: 1}
+llm_provider_succeeded {provider: gemini, model: gemini-3.5-flash-lite,
+                        streamed: true, attempt: 1, duration_ms: 3792.1}
+TTS status: 503
+STT status: 200 result {status: ok, text: '.', method: groq_whisper}
+```
+
+`gemini-3.5-flash-lite` inference was verified for this project. Groq fallback
+was not invoked in this single live call because Gemini succeeded; fallback
+behaviour is proven by mocked tests only. TTS remained blocked by the known
+Groq terms requirement. The STT sample was a synthetic beep, so the transcript
+`.` proves endpoint/provider connectivity, not speech accuracy. No provider
+load test or repeated quota discovery was performed.
+
+### Honest status
+
+Verified: model default and payload compatibility, structured error
+classification, bounded retry and jitter, circuit breaker, fallback policy,
+synthetic mode, failure persistence, per-session/IP quotas, session rotation,
+pending capacity, reservation release, duplicate ID idempotency, HTTP 429 with
+`Retry-After`, WebSocket stable error codes, proxy-header handling, cleanup,
+all original AC-01–AC-12, browser smoke, and real Gemini 3.5 Flash-Lite
+inference.
+
+Not run / not claimable: real Groq fallback on this key, real 429 RPM/TPM/RPD
+classification from a live response, real TTS audio (terms not accepted),
+real microphone capture, provider load tests, multi-worker coordination, and
+process-restart recovery. Circuit state, rate counters and reservations reset
+on process restart by design.

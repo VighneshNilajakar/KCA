@@ -13,7 +13,7 @@ from app.ai import LLMResult
 from app.config import Settings
 from app.main import create_app
 from app.speech import AudioResult, SpeechError, TranscribeResult
-from conftest import start_server
+from conftest import relaxed_limits, start_server
 from helpers import (
     WSClient,
     connect_client,
@@ -60,6 +60,18 @@ class FailingLLM(FakeLLM):
         raise RuntimeError("provider exploded")
 
 
+class UnavailableLLM(FakeLLM):
+    async def generate(self, messages, **kwargs) -> LLMResult:
+        self.calls.append(messages)
+        return LLMResult(
+            text="I'm having trouble reaching my language service right now.",
+            provider="unavailable",
+            model="none",
+            failed=True,
+            error_category="rate_limit:tpm",
+        )
+
+
 class FakeSpeech:
     def __init__(self) -> None:
         self.stt_available = True
@@ -101,8 +113,10 @@ class FakeSpeech:
 def voice_server(tmp_path):
     llm = FakeLLM()
     speech = FakeSpeech()
-    settings = Settings.from_env().with_overrides(
-        gemini_api_key="test-only-key", groq_api_key="test-only-key"
+    settings = relaxed_limits(
+        Settings.from_env().with_overrides(
+            gemini_api_key="test-only-key", groq_api_key="test-only-key"
+        )
     )
     db_path = tmp_path / "voice.db"
     app = create_app(db_path, settings=settings, llm=llm, speech=speech)
@@ -436,3 +450,47 @@ def test_voice_lifecycle_events_are_traceable(voice_server):
     persistence = types.index("response_persisted")
     delivery = types.index("delivery_attempt")
     assert persistence < delivery
+
+
+def test_provider_failure_is_persisted_as_failure_not_assistant_reply(voice_server):
+    server, llm, _ = voice_server
+    llm.generate = UnavailableLLM().generate  # type: ignore[method-assign]
+    session_id = unique_session("provider-fail")
+    message_id = new_id()
+
+    async def scenario() -> None:
+        from websockets.asyncio.client import connect as ws_connect
+
+        raw = await ws_connect(server.ws_url, open_timeout=5, close_timeout=5)
+        client = WSClient(raw)
+        await client.send("hello", session_id=session_id)
+        await client.recv_until(lambda m: m.get("type") == "session_state")
+        await client.send(
+            "submit_message",
+            session_id=session_id,
+            message_id=message_id,
+            text="do not fake an answer",
+            delay_ms=0,
+        )
+        status = await client.recv_until(
+            lambda m: m.get("type") == "request_status"
+            and m.get("client_message_id") == message_id
+            and m.get("status") == "failed"
+        )
+        assert status["failure_category"] == "rate_limit:tpm"
+        assert "trouble" in status["message"].lower()
+        await raw.close()
+
+    run(scenario())
+    state = wait_for_state(
+        server,
+        session_id,
+        lambda s: any(t["client_message_id"] == message_id and t["status"] == "failed"
+                      for t in s["turns"]),
+        timeout=5,
+    )
+    turn = next(t for t in state["turns"] if t["client_message_id"] == message_id)
+    assert turn["response"] is None
+    assert state["pending_responses"] == []
+    types = [event["type"] for event in state["events"]]
+    assert "response_persisted" not in types

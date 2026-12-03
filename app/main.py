@@ -21,10 +21,11 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from .admission import AdmissionController, AdmissionError
 from .ai import build_chat_messages, create_llm
 from .config import Settings
 from .db import Database, utc_now
@@ -99,7 +100,9 @@ class ClientConnection:
     connection_id: str
     session_id: str
     websocket: WebSocket
+    ip: str
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    admitted: bool = False
 
 
 class ConnectionManager:
@@ -119,6 +122,17 @@ class ConnectionManager:
 
     def has_connections(self, session_id: str) -> bool:
         return bool(self._by_session.get(session_id))
+
+    def count_session(self, session_id: str) -> int:
+        return len(self._by_session.get(session_id, ()))
+
+    def count_ip(self, ip: str) -> int:
+        return sum(
+            1
+            for connections in self._by_session.values()
+            for connection in connections
+            if connection.ip == ip
+        )
 
     def sessions(self) -> list[str]:
         return list(self._by_session.keys())
@@ -162,6 +176,25 @@ async def receive_payload(websocket: WebSocket) -> dict[str, Any]:
 
 def error_payload(error: ProtocolError) -> dict[str, Any]:
     return {"type": "error", "code": error.code, "message": error.message}
+
+
+def admission_payload(error: AdmissionError) -> dict[str, Any]:
+    return {
+        "type": "error",
+        "code": error.code,
+        "message": error.message,
+        "retry_after_seconds": round(error.retry_after, 2),
+    }
+
+
+def http_429(error: AdmissionError) -> HTTPException:
+    headers = {"Retry-After": str(max(1, int(error.retry_after + 0.999)))} if error.retry_after else None
+    return HTTPException(status_code=429, detail=error.message, headers=headers)
+
+
+def request_ip(request: Request, admission: AdmissionController) -> str:
+    peer = request.client.host if request.client else None
+    return admission.client_ip(peer, request.headers)
 
 
 def pending_response_record(turn: dict[str, Any]) -> dict[str, Any]:
@@ -350,6 +383,22 @@ async def process_turn(
                 user_text=turn["user_text"],
                 client_message_id=client_message_id,
             )
+            if result.failed:
+                failed = db.mark_failed(
+                    session_id, client_message_id, result.error_category or "unavailable"
+                )
+                await manager.broadcast(
+                    session_id,
+                    {
+                        "type": "request_status",
+                        "session_id": session_id,
+                        "client_message_id": client_message_id,
+                        "status": "failed",
+                        "message": result.text,
+                        "failure_category": result.error_category,
+                    },
+                )
+                return
             db.log_event(
                 session_id,
                 "llm_completed",
@@ -400,8 +449,13 @@ async def process_turn(
                     "session_id": session_id,
                     "client_message_id": client_message_id,
                     "status": failed["status"],
+                    "message": "I couldn't finish that reply. Please try again.",
+                    "failure_category": "processing_error",
                 },
             )
+    finally:
+        # Reservations are released on success, failure, cancellation and error.
+        app.state.admission.release_turn(session_id)
 
 
 def schedule_processing(
@@ -456,6 +510,8 @@ async def handle_client_message(
 ) -> None:
     db: Database = app.state.db
     manager: ConnectionManager = app.state.manager
+    admission: AdmissionController = app.state.admission
+    ip = connection.ip
     message_type = payload.get("type")
     supplied_session = payload.get("session_id")
     if supplied_session is not None and supplied_session != session_id:
@@ -463,37 +519,43 @@ async def handle_client_message(
             "session_mismatch", "payload session_id does not match connection"
         )
 
-    if message_type == "submit_message":
-        client_message_id = require_id(payload.get("message_id"), "message_id")
+    if message_type in {"submit_message", "finalize_transcript"}:
+        id_field = "message_id" if message_type == "submit_message" else "turn_id"
+        turn_id = require_id(payload.get(id_field), id_field)
         text = require_text(payload.get("text"))
         delay_ms = optional_delay(payload.get("delay_ms"))
-        turn, created = db.insert_turn(
-            session_id, client_message_id, text, "typed", delay_ms
-        )
-        await manager.broadcast(
-            session_id,
-            {
-                "type": "message_accepted",
-                "session_id": session_id,
-                "turn": turn,
-                "duplicate": not created,
-            },
-        )
-        if created:
-            schedule_processing(app, session_id, client_message_id, delay_ms)
-        elif turn["response"] and not turn["response"]["acknowledged"]:
-            await deliver_response(
-                app, session_id, client_message_id, "duplicate_submit"
-            )
-        return
+        origin = "typed" if message_type == "submit_message" else "transcript"
 
-    if message_type == "finalize_transcript":
-        turn_id = require_id(payload.get("turn_id"), "turn_id")
-        text = require_text(payload.get("text"))
-        delay_ms = optional_delay(payload.get("delay_ms"))
-        turn, created = db.insert_turn(
-            session_id, turn_id, text, "transcript", delay_ms
-        )
+        # Duplicate IDs never consume a new quota or a second reservation.
+        token = None
+        if db.get_turn(session_id, turn_id) is None:
+            try:
+                token = admission.admit_message(session_id, ip)
+            except AdmissionError as error:
+                db.log_event(
+                    session_id,
+                    "request_admission_rejected",
+                    client_message_id=turn_id,
+                    detail={
+                        "code": error.code,
+                        "retry_after_seconds": round(error.retry_after, 2),
+                        "kind": message_type,
+                    },
+                )
+                raise
+        try:
+            turn, created = db.insert_turn(
+                session_id, turn_id, text, origin, delay_ms
+            )
+        except Exception:
+            if token is not None:
+                admission.refund(token)
+            raise
+        if not created and token is not None:
+            # Insertion race: another connection accepted the same ID first.
+            admission.refund(token)
+            token = None
+
         await manager.broadcast(
             session_id,
             {
@@ -505,15 +567,16 @@ async def handle_client_message(
         )
         if created:
             schedule_processing(app, session_id, turn_id, delay_ms)
-            await manager.broadcast(
-                session_id,
-                {
-                    "type": "transcript_finalized",
-                    "session_id": session_id,
-                    "turn_id": turn_id,
-                    "durable": True,
-                },
-            )
+            if message_type == "finalize_transcript":
+                await manager.broadcast(
+                    session_id,
+                    {
+                        "type": "transcript_finalized",
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "durable": True,
+                    },
+                )
         elif turn["response"] and not turn["response"]["acknowledged"]:
             await deliver_response(app, session_id, turn_id, "duplicate_submit")
         return
@@ -521,6 +584,16 @@ async def handle_client_message(
     if message_type == "transcript_provisional":
         turn_id = require_id(payload.get("turn_id"), "turn_id")
         text = require_text(payload.get("text"))
+        try:
+            admission.admit_provisional(session_id, ip)
+        except AdmissionError as error:
+            db.log_event(
+                session_id,
+                "request_admission_rejected",
+                client_message_id=turn_id,
+                detail={"code": error.code, "kind": "provisional"},
+            )
+            raise
         # Deliberately do not store text or create a turn. Only the fact that a
         # provisional update was seen is logged; content remains UI-only.
         db.log_event(
@@ -624,6 +697,7 @@ def create_app(
     app.state.speech = resolved_speech
     app.state.audio_cache = {}
     app.state.audio_pending = set()
+    app.state.admission = AdmissionController(resolved_settings)
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -643,6 +717,7 @@ def create_app(
             ) else "synthetic",
             "stt_available": app.state.speech.stt_available,
             "tts_available": app.state.speech.tts_available,
+            "pending_work": app.state.admission.pending_global,
         }
 
     @app.get("/api/voice/config")
@@ -652,12 +727,22 @@ def create_app(
 
     @app.post("/api/speech/transcribe")
     async def transcribe_audio(
-        audio: UploadFile = File(...), session_id: str = ""
+        request: Request, audio: UploadFile = File(...), session_id: str = ""
     ) -> dict[str, Any]:
         try:
             session_id = require_session_id(session_id)
         except ProtocolError as error:
             raise HTTPException(status_code=400, detail=error.message) from error
+        admission: AdmissionController = app.state.admission
+        try:
+            admission.admit_stt(session_id, request_ip(request, admission))
+        except AdmissionError as error:
+            db.log_event(
+                session_id,
+                "request_admission_rejected",
+                detail={"code": error.code, "kind": "stt", "retry_after_seconds": round(error.retry_after, 2)},
+            )
+            raise http_429(error) from error
         settings: Settings = app.state.settings
         speech: SpeechService = app.state.speech
         data = await audio.read(settings.max_audio_bytes + 1)
@@ -706,12 +791,25 @@ def create_app(
         }
 
     @app.get("/api/audio/{response_id}")
-    async def get_audio(response_id: str, session_id: str = "") -> Response:
+    async def get_audio(
+        request: Request, response_id: str, session_id: str = ""
+    ) -> Response:
         try:
             session_id = require_session_id(session_id)
             require_id(response_id, "response_id")
         except ProtocolError as error:
             raise HTTPException(status_code=400, detail=error.message) from error
+        admission: AdmissionController = app.state.admission
+        try:
+            admission.admit_tts(session_id, request_ip(request, admission))
+        except AdmissionError as error:
+            db.log_event(
+                session_id,
+                "request_admission_rejected",
+                response_id=response_id,
+                detail={"code": error.code, "kind": "tts", "retry_after_seconds": round(error.retry_after, 2)},
+            )
+            raise http_429(error) from error
         turn = db.get_turn_by_response(session_id, response_id)
         if turn is None or not turn["response"]:
             raise HTTPException(status_code=404, detail="Response not found.")
@@ -778,6 +876,15 @@ def create_app(
 
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket) -> None:
+        admission: AdmissionController = app.state.admission
+        ip = admission.client_ip(
+            websocket.client.host if websocket.client else None, websocket.headers
+        )
+        try:
+            admission.allow_handshake(ip)
+        except AdmissionError:
+            await websocket.close(code=1008, reason="rate_limited")
+            return
         await websocket.accept()
         connection: ClientConnection | None = None
         session_id: str | None = None
@@ -789,11 +896,23 @@ def create_app(
                     "hello_required", "the first frame must be a hello message"
                 )
             session_id = require_session_id(first.get("session_id"))
+            try:
+                admission.allow_connection(
+                    session_id,
+                    ip,
+                    manager.count_ip(ip),
+                    manager.count_session(session_id),
+                )
+            except AdmissionError as error:
+                await websocket.send_json(admission_payload(error))
+                await websocket.close(code=1008, reason=error.code)
+                return
             prior_connection = db.has_prior_connection(session_id)
             connection = ClientConnection(
                 connection_id=uuid.uuid4().hex,
                 session_id=session_id,
                 websocket=websocket,
+                ip=ip,
             )
 
             db.log_event(
@@ -812,6 +931,7 @@ def create_app(
                 raise WebSocketDisconnect(1006)
             manager.register(connection)
             registered = True
+            connection.admitted = True
             db.log_event(
                 session_id,
                 "session_restored",
@@ -839,6 +959,8 @@ def create_app(
                     )
                 except ProtocolError as error:
                     await manager.send_to(connection, error_payload(error))
+                except AdmissionError as error:
+                    await manager.send_to(connection, admission_payload(error))
         except asyncio.TimeoutError:
             try:
                 await websocket.close(code=1008, reason="hello timeout")
